@@ -7,13 +7,11 @@ output and makes the move. No code path executes a transfer.
 `engine/schedule` is the decision layer and `fpl-agent schedule` is how it is reached.
 `make now` asks the warehouse what is due and does it, in one job:
 
-1. capture the market and the squad, then the actuals backfill, then project;
-2. refresh the league table and, when they are behind, the rival picks;
-3. settle every gameweek that is gradable, oldest first;
-4. rank, then check the state the run left behind with `status`;
-5. work out the **Instructions** - the stance, the chip against its alternatives, the
-   moves, the starting eleven, the captain, the vice-captain and the bench - print them,
-   write the brief, and append one record of them to the warehouse for `settle` to grade.
+1. Capture the market and squad, then backfill player results.
+2. Read the updated warehouse and settle newly finished gameweeks, oldest first.
+3. Recalculate positional corrections and project the transfer and chip horizons.
+4. Refresh the table and latest public rival squads together. Check the warehouse.
+5. Optimize once in the brief, print the Instructions, write the brief and save the recommendation for future grading.
 
 `make now DRY=--dry-run` shows the decision without acting on it.
 
@@ -30,12 +28,10 @@ A dry run writes nothing and exits 0. *Could not ask the question* and *nothing 
 never render the same: a warehouse that will not open still plans the capture, because the
 capture is what creates one, and the plan says why the rest was skipped.
 
-Without `--dry-run` the same command runs the Plan and reports **the first non-zero exit
-code**, not the last. A `snapshot` exiting 3 (no session) followed by a `project` exiting 1
-reports 3 — the capture is the irrecoverable step, and the recoverable code must never
-stand in for it. A failing step does not stop the ones after it. The brief is an ordinary
-Step carrying a tolerate-failure flag: a tolerated step's code is reported only when every
-other step succeeded.
+A failed capture or backfill stops the live run to prevent stale advice and invalid
+grades. Later failures allow the remaining reporting steps to run. The job reports
+the first failure. A brief failure determines the exit code only if everything else
+succeeded.
 
 The schedule adds no exit code of its own beyond one: **9** means another run holds the
 lock (below). Otherwise it propagates the failing step's.
@@ -50,16 +46,9 @@ passed, the target is locked: nothing is ranked until a capture targets the next
 Every capture is projected: the alternative is a snapshot with no projections, which
 `status` calls an inconsistency and exits 7 for.
 
-The league table is refreshed on every run, once the warehouse holds a league: `rivals`
-captures the standings (one public request, always current) and the picks (five calls that
-FPL hides until the gameweek starts), and a table that sat five days stale before a
-decision is what splitting them cost. Until a first full `rivals` run has recorded a
-league, the plan skips it and says so.
-
-The picks are planned whenever they are behind the last finished gameweek — the comparison
-`status` warns on and `warehouse.OwnershipSource` withholds on — because stale ownership is
-withheld from the brief rather than shown. That one needs a session, which the snapshot has
-just used.
+One `rivals` call discovers the configured leagues and refreshes the standings
+and public picks on every live run. FPL's current event identifies the latest
+public round. Before the season starts only standings are available.
 
 A gameweek is settled when it qualifies on three counts, and each was a bug before it was a
 condition:
@@ -137,7 +126,7 @@ login has to traverse the HTML form and that needs a real browser:
 
 ```bash
 uv run playwright install chromium     # once
-FPL_AUTO_LOGIN=true .venv/bin/fpl-agent snapshot --force
+FPL_AUTO_LOGIN=true uv run --locked fpl-agent snapshot --force
 ```
 
 After that the cached refresh token renews the session, and Chromium is only a
@@ -205,7 +194,7 @@ the quickest way to see what the scheduler currently believes.
 | --- | --- | --- |
 | `src/`, `tests/`, `CLAUDE.md`, `Makefile` | yes | the system and how to run it |
 | `tools/` | yes | one-off developer scripts; nothing deployed names them |
-| `.claude/skills/`, `.claude/settings.json`, `.claude/hooks/` | yes | shared: the workflow, the command allowlist, and the pre-commit test hook |
+| `.claude/skills/`, `.claude/settings.json`, `.claude/hooks/` | yes | shared: the workflow, the command allowlist, and the status hook |
 | `.claude/settings.local.json` | no | personal, and globally gitignored on this machine |
 | `learnings/*.md` | yes, once written | the reasoning, which is not re-derivable |
 | `logs/actions.jsonl` | yes, once written | what was decided, append-only |

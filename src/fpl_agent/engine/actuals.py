@@ -60,7 +60,7 @@ async def backfill_actuals(conn, client: FPLClient,
                            element_ids: list[int]) -> BackfillResult:
     """Pull per-gameweek actuals for the given players into player_gameweek.
 
-    Safe to re-run: rows are keyed on (element_id, round) and replaced, so a settled
+    Safe to re-run: rows are keyed on (element_id, round, fixture_id) and replaced, so a settled
     gameweek converges rather than duplicating.
 
     Returns what was fetched *and* what was lost. Rows that did arrive are kept - the

@@ -26,12 +26,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .. import config
-from . import lineups, storage, warehouse
+from . import calibration, forecast_inputs, lineups, storage, warehouse
 from .scoring import DC_THRESHOLDS, POSITIONS, Scoring
 
 logger = logging.getLogger("fpl_projection")
 
-MODEL_VERSION = "0.6.0"
+MODEL_VERSION = "0.8.2"
 
 # Transfer value is judged over three gameweeks, so a good fixture run counts and a
 # single-week spike does not dominate the decision.
@@ -222,10 +222,18 @@ def project_player(snap: sqlite3.Row, position: str, fixtures: list[dict],
     available = availability(snap)
     # A published lineup speaks to selection; FPL's flag speaks to fitness. They answer
     # different questions, so the lineup replaces the start rate rather than availability.
-    rate = start_rate(history, season_started) if lineup_rate is None else lineup_rate
+    selection = start_rate(history, season_started)
+    if "recent" in history:
+        selection = 0.55 * selection + 0.45 * history["recent"]
+    rate = selection if lineup_rate is None else lineup_rate
+    if lineup_rate == LINEUP_STARTER_PROB and "recent" in history:
+        rate = 0.75 * lineup_rate + 0.25 * selection
     p_start = available * rate
-    p_appear = available * (rate + (1 - rate) * BENCH_CAMEO_PROB)
-    expected_minutes = p_start * START_MINUTES + (p_appear - p_start) * CAMEO_MINUTES
+    cameo = history.get("cameo", BENCH_CAMEO_PROB)
+    p_appear = available * (rate + (1 - rate) * cameo)
+    p_long = p_start * history.get("long", 1.0)
+    expected_minutes = (p_start * history.get("start_minutes", START_MINUTES)
+                        + (p_appear - p_start) * history.get("sub_minutes", CAMEO_MINUTES))
     minutes_share = expected_minutes / 90.0
 
     played = _f(snap["minutes"])
@@ -240,18 +248,19 @@ def project_player(snap: sqlite3.Row, position: str, fixtures: list[dict],
     for fixture in fixtures:
         difficulty = fixture["difficulty"]
         # Harder fixture -> more goals conceded, fewer scored.
-        defensive_scale = 1 + (difficulty - NEUTRAL_DIFFICULTY) * DIFFICULTY_SENSITIVITY
-        attacking_scale = 1 - (difficulty - NEUTRAL_DIFFICULTY) * DIFFICULTY_SENSITIVITY
+        offset = (difficulty - NEUTRAL_DIFFICULTY) * DIFFICULTY_SENSITIVITY
+        defensive_scale = fixture.get("concede", 1 + offset)
+        attacking_scale = fixture.get("attack", 1 - offset)
 
         components["appearance"] += (
             p_appear * scoring.short_play
-            + p_start * (scoring.long_play - scoring.short_play)
+            + p_long * (scoring.long_play - scoring.short_play)
         )
         components["goals"] += xg90 * minutes_share * attacking_scale * scoring.goal(position)
         components["assists"] += xa90 * minutes_share * attacking_scale * scoring.assist(position)
 
         expected_conceded = xgc90 * defensive_scale
-        p_cs = clean_sheet_probability(expected_conceded) * p_start
+        p_cs = clean_sheet_probability(expected_conceded) * p_long
         components["clean_sheet"] += p_cs * scoring.clean_sheet(position)
         components["goals_conceded"] += (
             expected_conceded_penalties(expected_conceded) * p_start
@@ -265,7 +274,10 @@ def project_player(snap: sqlite3.Row, position: str, fixtures: list[dict],
 
         appearances = history.get("appearances", 0.0)
         bonus_rate = history.get("bonus", 0.0) / (appearances + BONUS_PRIOR_APPEARANCES)
-        components["bonus"] += bonus_rate * p_appear
+        components["bonus"] += bonus_rate * p_appear * _f(scoring.w.get("bonus"), 1)
+        if position == "GKP":
+            components["saves"] = (components.get("saves", 0) + p_appear
+                                   * history.get("saves", 0) * _f(scoring.w.get("saves")))
 
         cards_rate = history.get("yellow_per_90", 0.0)
         components["cards"] += cards_rate * minutes_share * _f(scoring.w.get("yellow_cards"))
@@ -401,9 +413,11 @@ def _fixtures_by_team(conn: sqlite3.Connection, gameweek: int) -> dict[int, list
         "WHERE event = ? AND finished = 0", (gameweek,)
     ):
         by_team.setdefault(row["team_h"], []).append(
-            {"difficulty": row["team_h_difficulty"] or NEUTRAL_DIFFICULTY, "home": True})
+            {"difficulty": row["team_h_difficulty"] or NEUTRAL_DIFFICULTY, "home": True,
+             "opponent": row["team_a"]})
         by_team.setdefault(row["team_a"], []).append(
-            {"difficulty": row["team_a_difficulty"] or NEUTRAL_DIFFICULTY, "home": False})
+            {"difficulty": row["team_a_difficulty"] or NEUTRAL_DIFFICULTY, "home": False,
+             "opponent": row["team_h"]})
     return by_team
 
 
@@ -450,11 +464,17 @@ def project_gameweek(conn: sqlite3.Connection, gameweek: Optional[int] = None,
             f"be scoring today's code against a result it can see. Bump MODEL_VERSION "
             f"to project the same gameweek again, or take a new snapshot")
 
+    adjustments = calibration.position_adjustments(
+        conn, min(snapshot.gameweek or gameweek, gameweek), model_version)
     scoring = Scoring.from_db(conn)
     history = _player_history(conn)
+    for player, estimates in forecast_inputs.playing_time(conn).items():
+        history.setdefault(player, {}).update(estimates)
     fixtures = _fixtures_by_team(conn, gameweek)
     priors = positional_priors(conn, snapshot.id)
     team_conceded = team_conceded_rates(conn, snapshot.id)
+    forecast_inputs.fixture_factors(
+        fixtures, forecast_inputs.attack_strength(conn, snapshot.id), team_conceded)
     played = conn.execute("SELECT MAX(round) AS r FROM player_gameweek").fetchone()["r"]
     season_started = bool(played)
     # Lineups are published for the next round only, so later horizon gameweeks fall
@@ -483,6 +503,11 @@ def project_gameweek(conn: sqlite3.Connection, gameweek: Optional[int] = None,
             season_started,
             lineup_rates.get(snap["element_id"]),
         )
+        raw_points = result["expected_points"]
+        if raw_points > 0 and snap["element_type"] in adjustments:
+            correction = round(raw_points * adjustments[snap["element_type"]], 3)
+            result["components"]["calibration"] = correction
+            result["expected_points"] = round(raw_points + correction, 3)
         rows.append((snapshot.id, gameweek, snap["element_id"], model_version,
                      result["expected_points"], result["p_start"],
                      result["expected_minutes"], result["fixture_count"],

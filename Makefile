@@ -1,6 +1,4 @@
-# Deterministic command sequences. Judgement lives in the skills that call these.
-# The console script is installed by `uv sync`; PYTHONPATH is no longer needed.
-AGENT := .venv/bin/fpl-agent
+AGENT := uv run --locked fpl-agent
 
 .PHONY: now snapshot backfill project rivals recommend hedge record settle status brief lint test
 
@@ -22,10 +20,10 @@ snapshot:            ## capture market + squad (refuses if auth is not configure
 backfill:            ## pull per-gameweek actuals
 	$(AGENT) snapshot --backfill-only
 
-project:             ## project the 3-gameweek horizon
-	$(AGENT) project --horizon 3
+project:             ## project the 4-gameweek horizon
+	$(AGENT) project --horizon 4 --chips
 
-rivals:              ## capture rival squads for the last finished gameweek
+rivals:              ## refresh standings and latest public rival squads
 	$(AGENT) rivals
 
 recommend:           ## rank transfers
@@ -45,19 +43,16 @@ status:              ## check the warehouse agrees with itself (read-only; exits
 settle:              ## grade a finished gameweek and draft a learning: make settle GW=3
 	$(AGENT) settle --gameweek $(GW) --learn
 
-# Read-only, and writes exactly one file: logs/gwNN.md, which is tracked. `make now`
-# writes it as its last step; this is for rewriting it without capturing again.
+# Rewrite the brief and save the recommendation without capturing again.
 brief:               ## write the gameweek brief: make brief
 	$(AGENT) brief
 
-# Pyflakes rules only: unused imports, unused locals, undefined names. Deliberately not
-# the style rules - `Optional[x]` -> `x | None` and friends would rewrite hundreds of lines
-# of working code to satisfy a preference, and none of the bugs this project has actually
-# had were visible to a linter. This catches the one thing that is: a name that is not
-# there. `make lint FIX=--fix` applies the safe fixes. uvx keeps ruff out of uv.lock, so
-# nothing new reaches the server on its next `uv sync`.
-lint:                ## report unused imports and undefined names: make lint FIX=--fix
-	uvx ruff check --select F $(FIX) src tests
+lint:
+	uv run --locked ruff check $(FIX) .
 
-test:                ## run the suite (tests/ is not a package, so -t tests)
-	PYTHONPATH=src:tests .venv/bin/python -m unittest discover -s tests -t tests -p 'test_*.py'
+test:
+	uv run --locked python -m unittest discover -s tests -t tests
+
+.PHONY: backtest
+backtest:             ## replay historical decisions without touching the live database
+	uv run --locked python -m fpl_agent.engine.backtest

@@ -1,0 +1,14 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: Ruff
+        entry: uv run --locked ruff check
+        language: system
+        types: [python]
+      - id: tests
+        name: Unit tests
+        entry: make test
+        language: system
+        pass_filenames: false
+        always_run: true

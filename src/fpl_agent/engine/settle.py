@@ -125,14 +125,14 @@ def settle_gameweek(conn: sqlite3.Connection, gameweek: int,
     rows = [] if source is None else conn.execute(
         """SELECT pr.id, pr.element_id, pr.expected_points, pr.p_start,
                   p.element_type, ps.now_cost,
-                  COALESCE(pg.total_points, 0) AS actual
+                  COALESCE(SUM(pg.total_points), 0) AS actual
            FROM projection pr
            JOIN player p ON p.element_id = pr.element_id
            JOIN player_snapshot ps ON ps.snapshot_id = pr.snapshot_id
                                   AND ps.element_id = pr.element_id
            LEFT JOIN player_gameweek pg ON pg.element_id = pr.element_id
                                        AND pg.round = pr.gameweek
-           WHERE pr.gameweek = ? AND pr.model_version = ? AND pr.snapshot_id = ?""",
+           WHERE pr.gameweek = ? AND pr.model_version = ? AND pr.snapshot_id = ? GROUP BY pr.id""",
         (gameweek, model_version, source.id),
     ).fetchall()
 

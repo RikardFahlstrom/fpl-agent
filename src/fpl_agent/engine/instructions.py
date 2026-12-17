@@ -4,18 +4,10 @@ For the target gameweek, the complete set of things to do (`CONTEXT.md`, *Instru
 This module builds them as one value, and renders that value for the terminal and for the
 brief's opening block from the same function, so the two cannot disagree.
 
-The lineup is the starting eleven that maximises projected points under a legal
-formation, the captain with the existing why line, a vice-captain, and the bench in the
-order the automatic substitutions will use it. The moves are `moves.plan`: how many
-transfers to make, if any, beside doing nothing and the best single swap. The chip is
-chosen from *whole alternatives*: no chip, bench boost, triple captain, free hit and
-wildcard, each with its own best moves, each scored as net expected points against doing
-nothing, so a chip is compared with the moves it replaces rather than valued alone. The
-chip's own gates still decide whether it may be played (its bar, and being the best
-remaining week within the noise band); the highest-scoring alternative that passes them
-wins, else the answer is hold, with the margin to the best alternative. The lineup is
-built on the squad *after* the chosen moves, since the transfers happen first. All of it is chosen
-under a *stance* (`engine/stance`): Protect or Chase, from the owner's league position.
+The joint planner compares opening chip choices over the same rolling horizon.
+Each continuation selects a legal squad, starters and captain every week and
+accounts for the owner's league position. Lineup and storage helpers also read
+older recommendations made with the single-squad baseline.
 
 Pure over stored rows: the projections of the squad's own capture, read through
 `chips.captain_picks`, the same record `recommend` and the chip values read.
@@ -23,14 +15,14 @@ Pure over stored rows: the projections of the squad's own capture, read through
 
 import json
 import sqlite3
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Any, Optional
 
-from . import chips, moves as movesmod, stance as stancemod, storage, warehouse
+from . import chips, moves as movesmod, stance as stancemod, storage, strategy, warehouse
 from . import squad as squads
-from .held import HeldPlayer, HeldSquad
-from .projection import HorizonMissing
+from .held import CHIP_TITLES, HeldPlayer, HeldSquad
+from .projection import HORIZON_GAMEWEEKS, HorizonMissing, stored_horizon
 from .stance import Stance
 from .warehouse import Capture
 
@@ -72,12 +64,16 @@ class Alternative:
     name: str                       # "no chip", "bench boost", ...
     chip: Optional[str]             # FPL's chip name; None for no chip
     total: float                    # net xP: the chip's gain plus its moves, after hits
-    playable: bool                  # the chip clears its own gates; True for no chip
+    playable: bool                  # scheduled this week, or no chip
     reason: str                     # the chip's verdict in the reader's words
     plan: Optional[movesmod.MovePlan]   # its best moves, None where there are none
 
+    opening_xp: Optional[float] = None
+    horizon_xp: Optional[float] = None
+
     def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "chip": self.chip, "total": self.total,
+        return {"opening_xp": self.opening_xp, "horizon_xp": self.horizon_xp,
+                "name": self.name, "chip": self.chip, "total": self.total,
                 "playable": self.playable, "reason": self.reason,
                 "plan": None if self.plan is None else self.plan.to_dict()}
 
@@ -85,7 +81,8 @@ class Alternative:
     def from_dict(cls, raw: dict[str, Any]) -> "Alternative":
         plan = raw.get("plan")
         return cls(raw["name"], raw["chip"], raw["total"], raw["playable"], raw["reason"],
-                   None if plan is None else movesmod.MovePlan.from_dict(plan))
+                   None if plan is None else movesmod.MovePlan.from_dict(plan),
+                   raw.get("opening_xp"), raw.get("horizon_xp"))
 
 
 @dataclass(frozen=True)
@@ -107,6 +104,7 @@ class Instructions:
     #: Every chip's verdict on the squad after the no-chip moves: the working behind the
     #: Chips line. Not stored; it is recomputed from the warehouse.
     verdicts: tuple[chips.Verdict, ...] = field(default=(), compare=False)
+    calendar: tuple[dict, ...] = ()
 
     @property
     def moves(self) -> tuple[movesmod.Move, ...]:
@@ -122,7 +120,7 @@ class Instructions:
                 "plan_note": self.plan_note, "stance": self.stance.to_dict(),
                 "effect": self.effect, "chip": self.chip,
                 "chip_note": self.chip_note,
-                "alternatives": [a.to_dict() for a in self.alternatives]}
+                "calendar": list(self.calendar), "alternatives": [a.to_dict() for a in self.alternatives]}
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "Instructions":
@@ -148,6 +146,7 @@ class Instructions:
                    effect=payload.get("effect", ""),
                    chip=payload.get("chip"),
                    chip_note=payload.get("chip_note", "not evaluated"),
+                   calendar=tuple(payload.get("calendar", ())),
                    alternatives=tuple(Alternative.from_dict(a)
                                       for a in payload.get("alternatives") or ()))
 
@@ -177,7 +176,7 @@ def _bench_reasons(bench: tuple[Slot, ...]) -> tuple[str, ...]:
 
 def lineup(conn: sqlite3.Connection, gameweek: int, model_version: str,
            holding: HeldSquad, stance: Stance = stancemod.NONE,
-           armband: Optional[str] = None) -> tuple[Optional[Lineup], str]:
+           armband: Optional[str] = None, selection=None) -> tuple[Optional[Lineup], str]:
     """The best legal lineup from the held fifteen, or None and the reason there is none.
 
     The XI is the best by expected points. The armband follows the stance: while chasing, a
@@ -197,7 +196,8 @@ def lineup(conn: sqlite3.Connection, gameweek: int, model_version: str,
     candidates = [squads.Candidate(p.element_id, p.name, p.team_id, p.element_type,
                                    p.selling_price, week[p.element_id][0])
                   for p in holding.players]
-    chosen = squads.best_xi(candidates)
+    chosen = (squads.best_xi(candidates) if selection is None else
+              [c for c in candidates if c.element_id in selection["xi"]])
     by_id = {p.element_id: p for p in holding.players}
     chosen_ids = {c.element_id for c in chosen}
     xi = tuple(_slot(by_id[c.element_id], c.xp)
@@ -212,9 +212,11 @@ def lineup(conn: sqlite3.Connection, gameweek: int, model_version: str,
                                 xi=[by_id[s.element_id] for s in xi])
     plain_best = picks[0]
     picks = sorted(picks, key=lambda p: -(p.xp + stance.bonus(p.element_id)))
+    if selection:
+        picks.sort(key=lambda p: (p.element_id != selection["captain"], p.element_id != selection["vice"]))
     captain, runner = picks[0], picks[1]
     captain_note = ""
-    if captain is not plain_best:
+    if captain is not plain_best and stance.applied:
         giving = plain_best.xp - captain.xp
         goal = ("a differential" if stance.mode == "chase" else "the field's choice")
         captain_note = (f"The stance chose {captain.name} (rivals' effective ownership "
@@ -285,14 +287,27 @@ def _wildcard_span(conn: sqlite3.Connection, holding: HeldSquad, capture: Captur
     return max(1, span)
 
 
-def _verdict(verdicts: list[chips.Verdict], name: str) -> Optional[chips.Verdict]:
-    return next((v for v in verdicts if v.state.name == name), None)
+def normal_move_gain(conn: sqlite3.Connection, holding: HeldSquad, plan: movesmod.MovePlan,
+                     weeks: int, stance: Stance, model_version: str) -> float:
+    """Value normal moves over exactly the weeks covered by a chip rebuild."""
+    if not plan.recommended or plan.weeks == weeks:
+        return _worth(plan)
+    capture = warehouse.capture(conn, holding.snapshot_id)
+    totals = stored_horizon(conn, capture.id, capture.gameweek, weeks, model_version)
+
+    def score(team: HeldSquad) -> float:
+        players = tuple(squads.Candidate(
+            p.element_id, p.name, p.team_id, p.element_type, p.selling_price,
+            totals[p.element_id] + stance.bonus(p.element_id, weeks)) for p in team.players)
+        return squads.Squad(players, squads.best_xi(players), 0).objective
+
+    return score(after_moves(holding, plan)) - score(holding) - plan.chosen.hit_cost
 
 
 def _alternatives(conn: sqlite3.Connection, gameweek: int, model_version: str,
                   holding: HeldSquad, capture: Capture, bar: float,
                   none_plan: Optional[movesmod.MovePlan], none_verdicts: list[chips.Verdict],
-                  stance: Stance) -> list[Alternative]:
+                  stance: Stance) -> tuple[list[Alternative], dict[str, int]]:
     """Every chip that can be valued, with its best moves, scored against doing nothing.
 
     A chip that cannot be evaluated - played, not yet open, expired - has no alternative:
@@ -306,23 +321,24 @@ def _alternatives(conn: sqlite3.Connection, gameweek: int, model_version: str,
         if not verdict.evaluated:
             continue
         name = verdict.state.name
-        plan, own, why = none_plan, verdict, ""
+        plan, why = none_plan, ""
         if name == "bboost":
             # With the bench counting in full this week the best moves differ, so they are
             # searched again - and the chip's value is read on the squad they leave.
             plan, why = _plan(conn, holding, capture, gameweek, bar, model_version, hit_cap=None,
                               bench_boost=True, stance=stance)
-            if plan is not None:
-                after = chips.evaluate(conn, gameweek, model_version,
-                                       after_moves(holding, plan))
-                own = _verdict(after, name) or verdict
-            total = own.now.value + _worth(plan)
+            # The boosted optimisation already includes changes to bench points.
+            # Add only the starting squad's extra bench value.
+            ids = [p.element_id for p in holding.players]
+            week = chips.squad_projections(conn, capture.id, model_version, ids, gameweek, gameweek)
+            original = chips.bench_boost_values(week, holding)
+            total = _worth(plan) + (original[0].value if original else 0)
         elif name == "3xc":
-            # The captain is who the stance would pick, so its adjustment rides on the chip.
-            picks = chips.captain_picks(conn, gameweek, model_version, after_moves(
-                holding, none_plan))
-            pull = stance.bonus(picks[0].element_id) if picks else 0.0
-            total = verdict.now.value + pull + base
+            selected, _ = lineup(conn, gameweek, model_version, after_moves(holding, none_plan), stance)
+            if not selected:
+                continue
+            captain = selected.captain
+            total = base + captain.xp + stance.bonus(captain.element_id)
         elif name in ("freehit", "wildcard"):
             # A rebuild: hits are free and the moves are the rebuild itself. A free hit's
             # squad is for this week only; a wildcard's is kept.
@@ -330,14 +346,31 @@ def _alternatives(conn: sqlite3.Connection, gameweek: int, model_version: str,
                 conn, holding, capture, model_version)
             plan, why = _plan(conn, holding, capture, gameweek, 0.0, model_version, weeks=weeks,
                               hit_cap=None, chip=name, stance=stance)
-            total = verdict.now.value
+            # Compare gains on the same horizon before adding them to the normal plan.
+            total = (base + _worth(plan) - normal_move_gain(
+                conn, holding, none_plan, weeks, stance, model_version)) if plan else 0.0
         else:
             continue
-        playable = own.play_now and (plan is not None or name == "3xc")
-        reason = own.reason if plan is not None or name == "3xc" else (
-            f"its moves could not be planned: {why}")
-        found.append(Alternative(own.title, name, round(total, 2), playable, reason, plan))
-    return found
+        reason = verdict.reason if plan else f"its moves could not be planned: {why}"
+        found.append(Alternative(verdict.title, name, round(total, 2), False, reason, plan))
+    gains = {a.chip: round(a.total - base, 2) for a in found[1:] if a.plan is not None}
+    calendar = chips.plan_chip_weeks(none_verdicts, gains, gameweek)
+    for index, option in enumerate(found[1:], 1):
+        name = option.chip
+        week = calendar.get(name)
+        play = week == gameweek
+        if name not in gains:
+            continue
+        if play:
+            reason = (f"play now: {gains[name]:+.1f} over normal moves, "
+                      "best use of the remaining chip weeks")
+        elif week:
+            reason = f"hold for GW{week} in the provisional chip plan"
+        else:
+            reason = ("hold: no extra value in the remaining slots"
+                      if option.reason.startswith("play") else option.reason)
+        found[index] = replace(option, playable=play, reason=reason)
+    return found, calendar
 
 
 def _choose(alternatives: list[Alternative]) -> tuple[Alternative, str]:
@@ -346,11 +379,8 @@ def _choose(alternatives: list[Alternative]) -> tuple[Alternative, str]:
     contenders = [a for a in alternatives[1:] if a.playable and a.total > none.total]
     if contenders:
         best = max(contenders, key=lambda a: a.total)
-        rivals = [a for a in alternatives if a is not best]
-        runner = max(rivals, key=lambda a: a.total)
-        return best, (f"play {best.name}: +{best.total:.1f} xP this week with its moves, "
-                      f"{best.total - runner.total:.1f} ahead of the best alternative "
-                      f"({runner.name}, +{runner.total:.1f}); {best.reason}")
+        return best, (f"play {best.name}, {best.total - none.total:.1f} ahead of normal moves "
+                      "after accounting for the remaining chip weeks")
     chips_only = alternatives[1:]
     if not chips_only:
         return none, "hold - no chip can be valued this gameweek"
@@ -363,7 +393,7 @@ def _choose(alternatives: list[Alternative]) -> tuple[Alternative, str]:
 
 
 def _effect(conn: sqlite3.Connection, holding: HeldSquad, capture: Optional[Capture],
-            gameweek: int, bar: float, model_version: str, stance: Stance, with_stance: Optional[movesmod.MovePlan],
+            gameweek: int, model_version: str, stance: Stance, with_stance: Optional[movesmod.MovePlan],
             lineup_found: Optional[Lineup]) -> str:
     """What the stance did to this gameweek's advice, in plain English.
 
@@ -372,7 +402,8 @@ def _effect(conn: sqlite3.Connection, holding: HeldSquad, capture: Optional[Capt
     """
     if not (stance.applied and stance.weight and with_stance is not None):
         return ""
-    plain, _ = _plan(conn, holding, capture, gameweek, bar, model_version,
+    plain, _ = _plan(conn, holding, capture, gameweek, with_stance.bar, model_version,
+                     weeks=with_stance.weeks, chip=with_stance.chip,
                      stance=Stance("none", stance.weight, applied=False))
     parts = []
     if plain is not None and {m.in_id for m in plain.moves} != {m.in_id for m in with_stance.moves}:
@@ -385,7 +416,96 @@ def _effect(conn: sqlite3.Connection, holding: HeldSquad, capture: Optional[Capt
     return "; ".join(parts) if parts else "none this gameweek: the same moves and captain"
 
 
-def build(conn: sqlite3.Connection, gameweek: int, model_version: str,
+def opening_plan(market, calendar):
+    holding = market.holding
+    first = calendar[0]
+    week, chip = first["week"], first["chip"]
+    sale = {p.element_id: p.selling_price for p in holding.players}
+
+    def candidate(i):
+        player = market.players[i]
+        return replace(player, cost=sale.get(i, player.cost), xp=market.points[week][i])
+
+    swaps = movesmod._pair([candidate(i) for i in first["outgoing"]],
+                           [candidate(i) for i in first["incoming"]])
+    original = squads.best_xi([candidate(i) for i in sale])
+    baseline = sum(p.xp for p in original) + max(p.xp for p in original)
+    net = first["xp"] - baseline
+    choice = movesmod.Option(len(swaps), first["hits"], net + first["hits"], net,
+                             sum(w["score"] for w in calendar), swaps)
+    return movesmod.MovePlan(first["free"], holding.transfer_cost or movesmod.DEFAULT_HIT,
+                             None, 0, 1, chip if chip in ("freehit", "wildcard") else None,
+                             (choice,), choice, choice if len(swaps) == 1 else None)
+
+
+
+def from_calendar(conn, market, version, stance, calendar, alternatives):
+    holding = market.holding
+    first = calendar[0]
+    week, chip = first["week"], first["chip"]
+    plan = opening_plan(market, calendar)
+    wearing = next((p.name for p in holding.players if (p.multiplier or 1) > 1), None)
+    found, why = lineup(conn, week, version, after_moves(holding, plan), stance,
+                        armband=wearing, selection=first)
+    for row in calendar:
+        row["captain_name"] = market.players[row["captain"]].name
+        row["sales"] = [market.players[i].name for i in row["outgoing"]]
+        row["purchases"] = [market.players[i].name for i in row["incoming"]]
+    note = f"Play {CHIP_TITLES[chip]}" if chip else "Hold"
+    future = [f"{CHIP_TITLES[w['chip']]} GW{w['week']}" for w in calendar[1:] if w["chip"]]
+    if not holding.chips:
+        note = "no chips captured"
+    if holding.transfers_made and not holding.restored_sales and any(
+            c.name == "freehit" and c.evaluable(week) for c in holding.chips):
+        note += ". Free Hit excluded because the previous deadline squad could not be verified"
+    if future:
+        note += ". Provisional plan includes " + ", ".join(future)
+    effect = (f"league adjustment {first['score'] - first['xp']:+.2f} on "
+              f"{first['xp']:.2f} projected points this week" if stance.applied else "")
+    return Instructions(week, found, why, plan, "", stance, effect,
+                        chip, note, alternatives, calendar=tuple(calendar))
+
+
+def build(conn, gameweek, model_version, holding, *, capture=None, bar=2.0,
+          locked=None, stance=None):
+    if holding and not locked and capture and (holding.free_transfers is None or (
+            holding.active_transfer_chip == "freehit" and holding.transfers_made
+            and not holding.restored_sales)):
+        why = "Cannot verify the opening allowance or Free Hit reversion. Check transfer history."
+        return Instructions(gameweek, note=why, plan_note=why, chip_note=why)
+    if (locked or not holding or not capture
+            or any(sum(p.element_type == pos for p in holding.players) != size
+                   for pos, size in squads.SQUAD_SHAPE.items())):
+        return build_baseline(conn, gameweek, model_version, holding, capture=capture,
+                              bar=bar, locked=locked, stance=stance)
+    if capture.id != holding.snapshot_id or capture.gameweek != gameweek:
+        why = "the squad capture does not match the requested gameweek"
+        return Instructions(gameweek, note=why, plan_note=why, chip_note=why)
+    mode = stance or stancemod.read(conn, holding)
+    market = strategy.read_market(conn, holding, gameweek, model_version, mode)
+    if not market:
+        why = "incomplete market projections, run make now"
+        return Instructions(gameweek, note=why, plan_note=why, chip_note=why)
+    try:
+        deferred = strategy.future_values(conn, market, model_version)
+        plans = strategy.compare(market, deferred)
+    except movesmod.NotProven as error:
+        why = f"solver did not prove its answer optimal ({error})"
+        found, note = lineup(conn, gameweek, model_version, holding, mode)
+        return Instructions(gameweek, found, note, plan_note=why, stance=mode, chip_note=why)
+    if not plans:
+        why = "no feasible squad for this market"
+        return Instructions(gameweek, note=why, plan_note=why, chip_note=why)
+    alternatives = tuple(Alternative(CHIP_TITLES.get(name, "no chip"), name, score, True,
+                                     ", ".join(f"GW{w['week']} {CHIP_TITLES[w['chip']]}"
+                                               for w in path if w["chip"]), opening_plan(market, path),
+                                     path[0]["xp"], sum(w["xp"] for w in path))
+                         for name, (score, path) in plans.items())
+    _, best = max(plans.values(), key=lambda item: item[0])
+    return from_calendar(conn, market, model_version, mode, best, alternatives)
+
+
+def build_baseline(conn: sqlite3.Connection, gameweek: int, model_version: str,
           holding: Optional[HeldSquad], *, capture: Optional[Capture] = None,
           bar: float = 2.0, locked: Optional[str] = None,
           stance: Optional[Stance] = None) -> Instructions:
@@ -402,32 +522,73 @@ def build(conn: sqlite3.Connection, gameweek: int, model_version: str,
         return Instructions(gameweek, note=why, plan_note=why, chip_note=why)
     if stance is None:
         stance = stancemod.read(conn, holding)
-    none_plan, plan_note = _plan(conn, holding, capture, gameweek, bar, model_version,
-                                 stance=stance)
+    active = next((c for c in holding.chips if c.status == "active"), None)
+    none_plan, plan_note = _plan(
+        conn, holding, capture, gameweek, 0.0 if holding.active_transfer_chip else bar,
+        model_version, stance=stance, weeks=1 if holding.active_transfer_chip == "freehit" else HORIZON_GAMEWEEKS,
+        bench_boost=bool(active and active.name == "bboost"))
     alternatives: list[Alternative] = []
     chosen = None
     verdicts = chips.evaluate(conn, gameweek, model_version,
                               after_moves(holding, none_plan))
-    if not verdicts:
+    if active:
+        chip_note = f"{active.title} already active"
+        verdicts = [replace(v, play_now=False, reason=chip_note) if v.evaluated else v
+                    for v in verdicts]
+    elif not verdicts:
         chip_note = "not evaluated - no chips captured (an authenticated snapshot records them)"
     elif none_plan is None:
         # The chips can still be valued on the squad as held, but not compared with moves
         # that could not be planned.
         chip_note = f"not compared - {plan_note}; each chip is valued on the squad as held"
     else:
-        alternatives = _alternatives(conn, gameweek, model_version, holding, capture,
-                                     bar, none_plan, verdicts, stance)
+        alternatives, calendar = _alternatives(
+            conn, gameweek, model_version, holding, capture, bar, none_plan, verdicts, stance)
         chosen, chip_note = _choose(alternatives)
+        by_chip = {a.chip: a for a in alternatives}
+        for index, verdict in enumerate(verdicts):
+            option = by_chip.get(verdict.state.name)
+            if verdict.evaluated and option:
+                verdicts[index] = replace(verdict, play_now=option.playable, reason=option.reason)
+        future = [f"{by_chip[name].name} GW{week}"
+                  for name, week in sorted(calendar.items(), key=lambda pair: pair[1])
+                  if week > gameweek]
+        if future:
+            chip_note += ". Provisional plan: " + ", ".join(future)
+        if chosen.chip in ("freehit", "wildcard"):
+            selected = next(v for v in verdicts if v.evaluated and v.state.name == chosen.chip)
+            later = [value for value in selected.values if value.gameweek > gameweek]
+            if later:
+                best_later = max(later, key=lambda value: value.value)
+                chip_note += (f". {chosen.name.capitalize()} adds {selected.now.value:.1f} xP now"
+                              f" versus {best_later.value:.1f} in its best later week"
+                              f" (GW{best_later.gameweek})")
     plan = none_plan if chosen is None else chosen.plan
-    chip = None if chosen is None else chosen.chip
+    chip = active.name if active else chosen.chip if chosen else None
     wearing = next((p.name for p in holding.players if (p.multiplier or 1) > 1), None)
     found, why = lineup(conn, gameweek, model_version, after_moves(holding, plan), stance,
                         armband=wearing)
+    if found and chip in ("freehit", "wildcard", "3xc"):
+        for index, verdict in enumerate(verdicts):
+            if verdict.state.name != chip or not verdict.now:
+                continue
+            if chip == "3xc":
+                today = replace(verdict.now, value=found.captain.xp, note=found.captain.name)
+            else:
+                # The stance and sale prices can change which rebuild actually won.
+                players = {p.element_id: p for p in after_moves(holding, plan).players}
+                squad = tuple(f"{slot.name} £{players[slot.element_id].selling_price / 10:.1f}m "
+                              f"{slot.xp:.1f}" for slot in (*found.xi, *found.bench))
+                today = replace(verdict.now, squad=squad,
+                                note=", ".join(move.in_name for move in plan.moves[:4]))
+            values = tuple(today if v.gameweek == gameweek else v for v in verdict.values)
+            verdicts[index] = replace(verdict, now=today, values=values,
+                                      best=max(values, key=lambda value: value.value))
     return Instructions(
         gameweek, found, note="not evaluated" if found else f"not evaluated - {why}",
         plan=plan, plan_note=plan_note, stance=stance,
-        effect=_effect(conn, holding, capture, gameweek, bar, model_version, stance,
-                       none_plan, found),
+        effect=_effect(conn, holding, capture, gameweek, model_version, stance,
+                       plan, found),
         chip=chip, chip_note=chip_note, alternatives=tuple(alternatives),
         verdicts=tuple(verdicts))
 
@@ -446,9 +607,16 @@ def moves_text(instructions: "Instructions") -> str:
     plan = instructions.plan
     if plan is None:
         return instructions.plan_note
+    if instructions.calendar:
+        row = instructions.calendar[0]
+        action = plan.chosen.text if plan.moves else "No transfers"
+        if row["chip"] == "freehit":
+            action += " (temporary squad)"
+        terms = f"{plan.free_transfers} free now, {row['following']} free next week"
+        return f"{action}. Hit {row['hits']} points. {terms}."
     terms = (f"{plan.free_transfers} free transfer{'' if plan.free_transfers == 1 else 's'}, "
              + (f"no hits while the {plan.chip} is played" if plan.chip else
-                "no hit cap while a chip is played" if plan.hit_cap is None else
+                f"{plan.hit_price} points per extra transfer" if plan.hit_cap is None else
                 f"hit cap {plan.hit_cap}"))
     if plan.recommended:
         o = plan.chosen
@@ -458,6 +626,8 @@ def moves_text(instructions: "Instructions") -> str:
                 f"{o.transfers} transfer{'' if o.transfers == 1 else 's'} - ")
         text = (f"{lead}{o.text}: +{o.gross:.1f} xP over {weeks}, net {o.net:+.1f} "
                 f"{_hits(o, plan)} ({terms})")
+        if plan.chip:
+            return text
         single = plan.single
         beside = ("best single swap "
                   + (f"{single.text} net {single.net:+.1f}" if single else "none"))
@@ -482,9 +652,13 @@ def stance_text(instructions: "Instructions") -> str:
 def chip_text(instructions: "Instructions") -> str:
     """The Chip line: play one, or hold, and what it was compared with."""
     text = instructions.chip_note
+    if instructions.calendar:
+        return text + ". Horizon scores by opening choice — " + ", ".join(
+            f"{a.name} {a.total:.2f}" for a in instructions.alternatives)
     if instructions.alternatives:
         compared = " · ".join(f"{a.name} {a.total:+.1f}" for a in instructions.alternatives)
-        text += f". Compared, as net xP against doing nothing: {compared}"
+        label = "stance-adjusted scores" if instructions.stance.applied else "net xP"
+        text += f". This week's alternatives ({label}): {compared}"
     return text
 
 
@@ -579,5 +753,5 @@ def last_before_deadline(conn: sqlite3.Connection, gameweek: int,
     """
     deadline = warehouse.deadline(conn, gameweek)
     found = [r for r in records(conn, gameweek, model_version)
-             if deadline is None or r.created_at <= deadline]
+             if deadline is None or r.created_at < deadline]
     return found[-1] if found else None

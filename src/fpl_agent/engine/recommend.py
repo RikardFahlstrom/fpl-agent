@@ -154,6 +154,8 @@ def recommend(conn: sqlite3.Connection, weeks: int = HORIZON_GAMEWEEKS,
     if holding is None:
         raise LookupError(
             "no squad captured; an authenticated snapshot is needed to recommend transfers")
+    if holding.remaining_transfers == 0 and not holding.active_transfer_chip and not holding.unlimited:
+        return []
     bank = holding.bank
 
     context = transfer_context(conn)
@@ -180,6 +182,7 @@ def recommend(conn: sqlite3.Connection, weeks: int = HORIZON_GAMEWEEKS,
             JOIN player p ON p.element_id = ps.element_id
             JOIN team t ON t.id = p.team_id
             WHERE ps.snapshot_id = ?
+              AND COALESCE(json_extract(ps.raw, '$.can_select'), 1)
               AND ps.status IN ({",".join("?" * len(held.BUYABLE))})""",
         (capture.id, *held.BUYABLE),
     ).fetchall()
@@ -201,7 +204,9 @@ def recommend(conn: sqlite3.Connection, weeks: int = HORIZON_GAMEWEEKS,
             # The club limit counts the squad after the swap.
             after = club_counts.get(cand["team_id"], 0) + (
                 -1 if cand["team_id"] == out_row.team_id else 0)
-            if after >= team_limit:
+            if after >= team_limit or any(
+                    count - int(team == out_row.team_id) > team_limit
+                    for team, count in club_counts.items()):
                 continue
 
             target = outlooks.get(cand["element_id"])
@@ -484,7 +489,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     conn = storage.connect(args.db)
     try:
-        target = warehouse.require_target(conn)
+        try:
+            target = warehouse.require_open_deadline(conn)
+        except LookupError as error:
+            print(f"Cannot recommend: {error}", file=sys.stderr)
+            return 1
         context = transfer_context(conn)
         try:
             recommendations = recommend(conn, args.weeks, args.top)

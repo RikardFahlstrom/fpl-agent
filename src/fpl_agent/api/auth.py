@@ -221,7 +221,8 @@ class FPLAutomation:
                             logger.info(f"Found email input using: {sel}")
                             await email_input.fill(self.email)
                             break
-                    except: continue
+                    except Exception:
+                        continue
 
                 if not email_input:
                     logger.error("Failed to find email field")
@@ -246,7 +247,8 @@ class FPLAutomation:
                             await pass_input.fill(self.password)
                             logger.info(f"Filled password using {sel}")
                             break
-                    except: continue
+                    except Exception:
+                        continue
 
                 if not pass_input:
                     logger.error("Failed to find password field")
@@ -273,7 +275,8 @@ class FPLAutomation:
                             logger.info(f"Clicked Submit using {sel}")
                             submit_clicked = True
                             break
-                    except: continue
+                    except Exception:
+                        continue
 
                 if not submit_clicked:
                     self.failure_reason = "The current Premier League login page did not expose its Sign In action."

@@ -78,30 +78,11 @@ def load_credentials() -> tuple[str, str]:
 # sensitive as the password itself.
 
 
-# The cache lived under the fork's name until 2026-09-12. The rotating refresh token in
-# it is the one thing a server cannot get back without a browser, so the old location
-# is moved rather than abandoned: once, the first time the new one is asked for and
-# does not exist. Nothing is copied, because two copies of a rotating token fight.
-_LEGACY_CACHE_DIR = "fpl-mcp"
-
-
 def cache_path() -> Path:
     configured = os.environ.get("FPL_TOKEN_CACHE", "").strip()
     if configured:
         return Path(configured).expanduser()
-    path = Path.home() / ".config" / "fpl-agent" / "session.json"
-    legacy = Path.home() / ".config" / _LEGACY_CACHE_DIR / "session.json"
-    if not path.exists() and legacy.exists():
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(legacy, path)
-            logger.info("Moved the FPL token cache from %s to %s", legacy, path)
-        except OSError as error:
-            logger.warning("Could not move the FPL token cache from %s (%s).",
-                           legacy, error)
-            return legacy
-    return path
-
+    return Path.home() / ".config" / "fpl-agent" / "session.json"
 
 def _write_cache(payload: dict[str, Any]) -> None:
     """Write the cache atomically and owner-only.
@@ -425,8 +406,7 @@ async def bootstrap_session() -> Optional[FPLClient]:
 async def reauth_hook(client: FPLClient) -> bool:
     """Re-authenticate an existing client in place after a 401.
 
-    Registered on clients so that every tool benefits without any tool knowing
-    about re-authentication.
+    The client retries once so individual API calls need no login logic.
     """
     if not env_flag("FPL_AUTO_LOGIN"):
         return False

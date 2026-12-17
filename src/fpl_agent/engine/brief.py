@@ -48,8 +48,8 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from .. import config
-from . import (chips, held, instructions as instr, lineups, pricing, recommend, settle, status, storage,
-               warehouse)
+from . import (calibration, chips, grading, held, instructions as instr, lineups, pricing,
+               recommend, settle, status, storage, warehouse)
 from .projection import HORIZON_GAMEWEEKS, MODEL_VERSION, HorizonMissing
 
 logger = logging.getLogger("fpl_brief")
@@ -122,6 +122,7 @@ class Evaluation:
     ownership: warehouse.OwnershipSource
     instructions: instr.Instructions      # what to do for the target gameweek
     falling: list[pricing.PriceOutlook]   # held players FPL forecasts to fall
+    adjustments: dict[int, float]
     last_settled: Optional[dict[str, Any]]
     learnings: list[settle.Learning]
     deadlines: dict[int, Optional[datetime]]
@@ -275,28 +276,34 @@ def last_settled(conn: sqlite3.Connection) -> Optional[dict[str, Any]]:
     if row is None:
         return None
     slices = settle.calibration(conn, row["gameweek"], row["model_version"])
+    grade = grading.grade(conn, row["gameweek"], row["model_version"])
     return {"gameweek": row["gameweek"], "model_version": row["model_version"],
+            "review": grading.render(row["gameweek"], row["model_version"], grade),
             "n": row["n"], "slices": slices}
 
 
 def previous_round(conn: sqlite3.Connection, gameweek: int,
                    holding: Optional[held.HeldSquad]) -> Optional[dict[str, Any]]:
-    """Settlement and final Inner standings for the preceding round, never a live rank."""
+    """Settlement and final primary league standings for the preceding round, never a live rank."""
     if gameweek <= 1:
         return None
     round = warehouse.gameweeks(conn, MODEL_VERSION).get(gameweek - 1)
     result = {"gameweek": round.round, "finished": round.finished,
               "settled": round.finished and (round.graded or round.settled_earlier),
-              "league": "The inner: final standings unavailable"}
-    if not result["settled"] or holding is None or holding.entry_id is None:
+              "projected": round.projected,
+              "league": "final standings unavailable"}
+    if not result["finished"] or holding is None or holding.entry_id is None:
         return result
     if not conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='league_standing'").fetchone():
         return result
+    leagues = config.rival_leagues()
+    if not leagues:
+        return result
     rows = conn.execute(
         """SELECT s.*, l.name FROM league_standing s JOIN league l ON l.id=s.league_id
-           WHERE s.gameweek=? AND s.finished=1 AND lower(l.name) IN ('inner','the inner')
-           ORDER BY s.rank""", (round.round,)).fetchall()
+           WHERE s.gameweek=? AND s.finished=1 AND l.id=?
+           ORDER BY s.rank""", (round.round, leagues[0])).fetchall()
     own = next((r for r in rows if r["entry_id"] == holding.entry_id), None)
     if own is None or own["rank"] is None:
         return result
@@ -344,6 +351,8 @@ def previous_line(evaluation: Evaluation) -> str:
     if past is None:
         return "no previous gameweek"
     text = f"GW{past['gameweek']} "
+    if past["finished"] and not past["settled"] and not past["projected"]:
+        return f"{text}no target forecast to grade. {past['league']}"
     if not past["settled"]:
         why = "fixtures not finished" if not past["finished"] else "not graded yet"
         return f"{text}not settled ({why}); league analysis pending"
@@ -421,6 +430,7 @@ def evaluate(conn: sqlite3.Connection, gameweek: int, *,
     # The held squad, read once: availability, the captain and the chips all take it.
     holding = held.read(conn, capture) if capture else None
     squad = squad_availability(conn, holding, gameweek) if holding else []
+    state["chip_states"] = holding.chips if holding else ()
     locked = (warehouse.locked_note(gameweek, deadline, now,
                                     warehouse.last_kickoff(conn, gameweek))
               if deadline is not None and deadline <= now else None)
@@ -440,6 +450,7 @@ def evaluate(conn: sqlite3.Connection, gameweek: int, *,
         ownership=ownership, instructions=instructions,
         falling=(falling_holdings(conn, capture.id, squad, now)
                  if capture and squad else []),
+        adjustments=calibration.position_adjustments(conn, gameweek, MODEL_VERSION),
         last_settled=last_settled(conn),
         learnings=settle.read_learnings(learnings_dir),
         deadlines={g.round: warehouse.deadline(conn, g.round)
@@ -508,7 +519,12 @@ def render_block(evaluation: Evaluation, *, markdown: bool = True) -> list[str]:
     top = listing["moves"][0] if listing["moves"] else None
 
     # Ownership - of the move when there is one, of the rivals capture otherwise.
-    if top is not None:
+    advice = evaluation.instructions
+    if advice.calendar and advice.stance.applied:
+        ownership = ", ".join(f"{p.name} {advice.stance.eo(p.element_id):.0%}"
+                              for p in (advice.lineup.captain, advice.lineup.vice))
+        ownership = "Rival effective ownership — " + ownership
+    elif top is not None and not advice.calendar:
         ownership = recommend.move_lines(top)[1].replace("Ownership not shown", "not shown")
     else:
         source = evaluation.ownership
@@ -519,6 +535,11 @@ def render_block(evaluation: Evaluation, *, markdown: bool = True) -> list[str]:
     # Chips: one clause per chip, then the wall.
     if evaluation.locked:
         chip_line = f"not evaluated - gameweek {evaluation.gameweek} is locked"
+    elif advice.calendar:
+        chip_line = ", ".join(f"{c.title} {c.describe(evaluation.gameweek)}"
+                              + (f" through GW{c.stop_event}" if c.stop_event and c.status == "available" else "")
+                              for c in state.get("chip_states", ()) if c.open_in(evaluation.gameweek))
+        chip_line = chip_line or advice.chip_note
     else:
         chip_line = (chips.chips_line(evaluation.chips, evaluation.gameweek) if squad
                      else "not evaluated - no squad captured")
@@ -535,7 +556,7 @@ def render_block(evaluation: Evaluation, *, markdown: bool = True) -> list[str]:
     # Deadline.
     if deadline is None:
         when = "unknown - no fixtures recorded"
-    elif remaining < timedelta(0):
+    elif remaining <= timedelta(0):
         when = f"GW{evaluation.gameweek} passed {_hours(-remaining)} ago"
     else:
         when = f"GW{evaluation.gameweek}, {_hours(remaining)} away"
@@ -549,6 +570,12 @@ def render_block(evaluation: Evaluation, *, markdown: bool = True) -> list[str]:
 
     # Learnings.
     pending = learnings_line(evaluation.learnings)
+    if evaluation.adjustments:
+        changes = ", ".join(f"{instr.POSITIONS[position]} {change:+.1%}"
+                            for position, change in evaluation.adjustments.items())
+        pending = f"Forecast adjustments from graded rounds ({changes}). {pending}"
+    elif evaluation.last_settled:
+        pending = f"No positional correction passed the historical check. {pending}"
 
     # Data.
     failed = [c.label for c in evaluation.checks if c.failed]
@@ -606,7 +633,7 @@ def render_brief(evaluation: Evaluation) -> str:
     # The banner. First thing on the page, because it re-reads everything under it.
     if evaluation.locked:
         lines += [f"> **GAMEWEEK {gameweek} LOCKED.** {evaluation.locked}", ""]
-    elif state["chip"]:
+    elif state["chip"] and not evaluation.instructions.calendar:
         lines += [f"> **{state['chip'].upper()} ACTIVE.** Transfers cost nothing this "
                   f"gameweek, so every move below is \"positive\" and the ranking means "
                   f"much less than usual. This tool ranks single like-for-like swaps; a "
@@ -692,7 +719,25 @@ def render_brief(evaluation: Evaluation) -> str:
     # 4b. Chips: the week-by-week working behind the line.
     lines += ["## Chips", ""]
     valued = [v for v in evaluation.chips if v.values]
-    if not evaluation.chips:
+    advice = evaluation.instructions
+    if advice.calendar:
+        rows = [[str(w["week"]), w["chip"] or "–", w["captain_name"],
+                 ", ".join(w["sales"]) or "–", ", ".join(w["purchases"]) or "–",
+                 f"{w['free']} → {w['following']}", str(w["hits"]), f"{w['xp']:.2f}"]
+                for w in advice.calendar]
+        lines += _table(["GW", "Chip", "Captain", "Sell", "Buy", "Free transfers", "Hit", "Net xP"],
+                        ["---"] * 8, rows)
+        lines += ["", f"Projected total **{sum(w['xp'] for w in advice.calendar):.2f}** after hits. "
+                  "Future weeks are provisional at today's prices. Free Hit changes revert after one week.",
+                  "", "Each opening choice gets its own optimized continuation. Scores include the league "
+                  "adjustment and deduct the estimated later value of any chip spent before a longer window closes.",
+                  ""]
+        lines += _table(["Opening choice", "Chip schedule", "Opening net xP", "Total net xP", "Score"],
+                        ["---", "---", "---:", "---:", "---:"],
+                        [[a.name, a.reason or "Hold", f"{a.opening_xp:.2f}",
+                          f"{a.horizon_xp:.2f}", f"{a.total:.2f}"] for a in advice.alternatives])
+        lines.append("")
+    elif not evaluation.chips:
         lines += ["No chips captured - an authenticated snapshot records them.", ""]
     else:
         lines += [f"- {v.title.capitalize()}: {v.reason}."
@@ -736,54 +781,57 @@ def render_brief(evaluation: Evaluation) -> str:
                       f"the moves with no chip. Only the next gameweek has predicted "
                       f"lineups; every later week is the player's rates against that "
                       f"week's fixtures, which is why this week tends to look best and "
-                      f"why a chip also has to clear its bar (bench boost "
+                      f"why early plays have thresholds (bench boost "
                       f"{chips.CHIP_BARS['bboost']:.0f}, triple captain "
                       f"{chips.CHIP_BARS['3xc']:.0f}, free hit "
                       f"{chips.CHIP_BARS['freehit']:.0f} over the held squad, wildcard "
                       f"{chips.CHIP_BARS['wildcard']:.0f} over {chips.WILDCARD_HORIZON} "
-                      f"weeks). A rebuild is the best legal fifteen today's prices buy "
+                      f"weeks). In the final four weeks a positive gain can qualify below "
+                      f"the threshold. Only one chip can be scheduled per week. "
+                      f"A rebuild is the best legal fifteen today's prices buy "
                       f"with bank plus selling prices. {reach}.",
                       ""]
 
     # 5. The ranked list.
-    lines += [f"## Transfers ranked (net xP over {HORIZON_GAMEWEEKS} gameweeks)", ""]
-    if listing["reason"]:
-        lines += [f"No ranking: {listing['reason']}", ""]
-    elif not listing["moves"]:
-        tail = (f" that survives a {state['hit_cost']}-point hit"
-                if state.get("hit_cost") else "")
-        lines += [f"No transfer improves the squad over the horizon within budget{tail}.",
-                  ""]
-    else:
-        source = listing["moves"][0]["ownership"]
-
-        def owned(player: dict[str, Any]) -> str:
-            if not source["fresh"]:
-                return "-"
-            return f"{player['owned_by']} of {player['managers']}"
-
-        rows = []
-        for i, move in enumerate(listing["moves"], 1):
-            rows.append([str(i), f"{move['in']['name']} ({move['in']['team']})",
-                         owned(move["in"]), move["out"]["name"], owned(move["out"]),
-                         f"{move['net_xp_delta']:+.2f}", f"{move['xp_delta']:+.2f}",
-                         str(move["hit_cost"]), move["urgency"],
-                         move["out"]["slot"]])
-        lines += _table(["#", "in", "rivals own", "out", "rivals own",
-                         "net xP", "gross xP", "hit", "urgency", "slot"],
-                        ["---:", "---", "---:", "---", "---:",
-                         "---:", "---:", "---:", "---", "---"], rows)
-        if source["fresh"]:
-            lines += ["", f"*Rivals own* counts the rivals in your leagues holding the "
-                          f"player, from their gameweek {source['gameweek']} squads "
-                          f"({source['managers']} rivals)."]
+    if not advice.calendar:
+        lines += [f"## Transfers ranked (net xP over {HORIZON_GAMEWEEKS} gameweeks)", ""]
+        if listing["reason"]:
+            lines += [f"No ranking: {listing['reason']}", ""]
+        elif not listing["moves"]:
+            tail = (f" that survives a {state['hit_cost']}-point hit"
+                    if state.get("hit_cost") else "")
+            lines += [f"No transfer improves the squad over the horizon within budget{tail}.",
+                      ""]
         else:
-            lines += ["", f"Ownership not shown: {source['reason']}."]
-        lines += ["",
-                  f"Every option is priced as *the next transfer you would make*, not as "
-                  f"the nth move of a plan, so the same hit applies to all of them. A move "
-                  f"is worth making from a net **{evaluation.threshold:.1f}** xP; "
-                  f"anything under that is in this table as a record.", ""]
+            source = listing["moves"][0]["ownership"]
+
+            def owned(player: dict[str, Any]) -> str:
+                if not source["fresh"]:
+                    return "-"
+                return f"{player['owned_by']} of {player['managers']}"
+
+            rows = []
+            for i, move in enumerate(listing["moves"], 1):
+                rows.append([str(i), f"{move['in']['name']} ({move['in']['team']})",
+                             owned(move["in"]), move["out"]["name"], owned(move["out"]),
+                             f"{move['net_xp_delta']:+.2f}", f"{move['xp_delta']:+.2f}",
+                             str(move["hit_cost"]), move["urgency"],
+                             move["out"]["slot"]])
+            lines += _table(["#", "in", "rivals own", "out", "rivals own",
+                             "net xP", "gross xP", "hit", "urgency", "slot"],
+                            ["---:", "---", "---:", "---", "---:",
+                             "---:", "---:", "---:", "---", "---"], rows)
+            if source["fresh"]:
+                lines += ["", f"*Rivals own* counts the rivals in your leagues holding the "
+                              f"player, from their gameweek {source['gameweek']} squads "
+                              f"({source['managers']} rivals)."]
+            else:
+                lines += ["", f"Ownership not shown: {source['reason']}."]
+            lines += ["",
+                      f"Every option is priced as *the next transfer you would make*, not as "
+                      f"the nth move of a plan, so the same hit applies to all of them. A move "
+                      f"is worth making from a net **{evaluation.threshold:.1f}** xP; "
+                      f"anything under that is in this table as a record.", ""]
 
     # 6. Calibration.
     lines += ["## Last settled gameweek", ""]
@@ -806,7 +854,7 @@ def render_brief(evaluation: Evaluation) -> str:
             head += (f" Overall bias {overall[0].bias:+.2f} (predicted minus actual, "
                      f"per player per game: positive means the model expected too "
                      f"much), MAE {overall[0].mae:.2f} (average size of the miss).")
-        lines += [head, ""]
+        lines += [head, "", *[f"- {line.strip()}" for line in settled["review"].strip().splitlines()], ""]
         lines += _table(["group", "slice", "n", "predicted", "actual", "bias", "MAE"],
                         ["---", "---", "---:", "---:", "---:", "---:", "---:"], rows)
         lines.append("")
@@ -817,7 +865,7 @@ def render_brief(evaluation: Evaluation) -> str:
     lines += _table(["check", "level", "detail"], ["---", "---", "---"],
                     [[c.label, c.level, c.detail.replace("|", "\\|")] for c in checks])
     lines += ["",
-              "_Written by `fpl-agent brief`, read-only against the warehouse._", ""]
+              "_Generated by `fpl-agent brief`._", ""]
     return with_deadlines("\n".join(lines), evaluation)
 
 
@@ -861,7 +909,7 @@ def record_instructions(db: Path, evaluation: Evaluation) -> str:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Write the gameweek brief from the warehouse. Read-only.")
+        description="Write the gameweek brief and save the recommendation.")
     parser.add_argument("--db", type=Path, default=storage.DEFAULT_DB_PATH)
     parser.add_argument("--gameweek", type=int,
                         help="defaults to the latest snapshot's target gameweek")

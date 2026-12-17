@@ -20,3 +20,12 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/fpl_agent"]
+
+[dependency-groups]
+dev = [
+    "prek>=0.6.1",
+    "ruff>=0.17.7",
+]
+
+[tool.ruff.lint]
+select = ["E401", "E701", "E722", "E9", "F"]

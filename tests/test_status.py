@@ -44,7 +44,7 @@ class WarehouseBuilder:
         """The row only a logged-in capture writes: `record_my_team` stores it with the
         squad, and a market-only capture has neither."""
         self.conn.execute(
-            "INSERT OR REPLACE INTO my_state VALUES (?,?,100,1000,1,4,'[]')",
+            "INSERT OR REPLACE INTO my_state VALUES (?,?,100,1000,1,4,'[]',0)",
             (snapshot_id, entry_id))
 
     def projections(self, snapshot_id, gameweek, n=3, model_version=MODEL_VERSION):

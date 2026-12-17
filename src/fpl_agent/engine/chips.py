@@ -16,7 +16,8 @@ the held squad, free hit and wildcard from a rebuilt one).
 
 import json
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Iterable, Optional
 
 from . import squad as squads
@@ -253,6 +254,8 @@ class Verdict:
             return ("not evaluated" if self.state.evaluable(self.gameweek)
                     else self.state.describe(self.gameweek))
         bar = CHIP_BARS.get(self.state.name)
+        if self.play_now and self.now.value < bar and self.state.stop_event:
+            return f"PLAY NOW (+{self.now.value:.1f}, expires GW{self.state.stop_event})"
         if self.play_now:
             return f"PLAY NOW (+{self.now.value:.1f}, bar {bar:.0f})"
         if self.best and self.best.gameweek != self.now.gameweek and self.best.value >= (bar or 0):
@@ -284,13 +287,26 @@ def squad_projections(conn: sqlite3.Connection, snapshot_id: int, model_version:
     return by_week
 
 
+def projected_slots(week, holding: HeldSquad) -> tuple[set[int], set[int]]:
+    """Use the XI we would actually field, even when the saved team is out of date."""
+    players = [squads.Candidate(p.element_id, p.name, p.team_id, p.element_type,
+                                p.selling_price, week[p.element_id][0])
+               for p in holding.players if p.element_id in week]
+    starters = {p.element_id for p in squads.best_xi(players)}
+    if any(sum(p.element_type == kind for p in players) != count
+           for kind, count in squads.SQUAD_SHAPE.items()):
+        starters = {p.element_id for p in holding.xi}
+    return starters, {p.element_id for p in holding.players} - starters
+
+
 def bench_boost_values(by_week, holding: HeldSquad) -> list[ChipValue]:
     """The bench's projected points, week by week: what the chip adds."""
-    bench = [p.element_id for p in holding.bench]
     values = []
     for gameweek in sorted(by_week):
         week = by_week[gameweek]
-        held = [week[e] for e in bench if e in week]
+        _, bench = projected_slots(week, holding)
+        held = [week[p.element_id] for p in holding.players
+                if p.element_id in bench and p.element_id in week]
         if not held:
             continue
         values.append(ChipValue(gameweek, round(sum(x[0] for x in held), 2),
@@ -300,11 +316,12 @@ def bench_boost_values(by_week, holding: HeldSquad) -> list[ChipValue]:
 
 def triple_captain_values(by_week, holding: HeldSquad) -> list[ChipValue]:
     """The best XI player's projected points, week by week: the extra 1x the chip adds."""
-    xi = [p.element_id for p in holding.xi]
     values = []
     for gameweek in sorted(by_week):
         week = by_week[gameweek]
-        held = [week[e] for e in xi if e in week]
+        xi, _ = projected_slots(week, holding)
+        held = [week[p.element_id] for p in holding.players
+                if p.element_id in xi and p.element_id in week]
         if not held:
             continue
         xp, fixtures, name, _ = max(held, key=lambda x: x[0])
@@ -399,7 +416,12 @@ def rebuild_values(by_week, holding: HeldSquad, held_by_week, span: int,
         held_xp = {e: sum(held_by_week.get(w, {}).get(e, (0.0,))[0] for w in weeks)
                    for e in owned}
         held = held_squad(holding, candidates, held_xp)
-        best = squads.best_squad(candidates, holding.budget, holding.team_limit)
+        # Keeping an owned player costs his selling value, including any retained profit.
+        pool = [c for c in candidates if c.element_id not in owned]
+        if held:
+            prices = {p.element_id: p.selling_price for p in holding.players}
+            pool.extend(replace(c, cost=prices[c.element_id]) for c in held.players)
+        best = squads.best_squad(pool, holding.budget, holding.team_limit)
         if held is None or best is None:
             continue
         gain = best.objective - held.objective
@@ -416,12 +438,16 @@ def decide(state: ChipState, values: list[ChipValue], gameweek: int,
     """Play now if this week clears the chip's bar *and* is the best remaining week or
     within the band of it; otherwise hold. The reason is written for the page."""
     bar = CHIP_BARS.get(state.name, 0.0) if bar is None else bar
+    values = [v for v in values if state.evaluable(v.gameweek)]
     now = next((v for v in values if v.gameweek == gameweek), None)
     if now is None:
         return Verdict(state, gameweek, tuple(values), None, None, False,
                        "not evaluated - no value for this gameweek" +
                        ("" if values else " (nothing projected to value)"))
     best = max(values, key=lambda v: v.value)
+    if state.stop_event == gameweek and now.value > 0:
+        return Verdict(state, gameweek, tuple(values), now, best, True,
+                       f"play now: expires after GW{gameweek}, adds {now.value:.1f} points")
     weeks_left = len(values)
     if now.value < bar:
         later = [v for v in values if v.gameweek != gameweek and v.value >= bar]
@@ -439,6 +465,45 @@ def decide(state: ChipState, values: list[ChipValue], gameweek: int,
     return Verdict(state, gameweek, tuple(values), now, best, False,
                    f"hold for GW{best.gameweek}: +{best.value:.1f} ({best.note}) "
                    f"against +{now.value:.1f} now")
+
+
+def plan_chip_weeks(verdicts: list[Verdict], gains: dict[str, float],
+                    gameweek: int) -> dict[str, int]:
+    """Maximise incremental points with at most one chip per week.
+
+    Today's gains include the opportunity cost of forgoing the normal moves.
+    Future values are provisional, using the current squad and fixtures. Keep
+    the early-season threshold until the last four rounds (one per chip
+    type). A short projection horizon alone never implies imminent expiry.
+    """
+    available = {v.state.name: v for v in verdicts if v.evaluated and v.state.name in gains}
+    if not available or any(v.state.status == "active" for v in verdicts):
+        return {}
+    values = {name: {x.gameweek: x.value for x in v.values if v.state.open_in(x.gameweek)}
+              for name, v in available.items()}
+    last = max(week for weeks in values.values() for week in weeks)
+    for name in available:
+        values[name][gameweek] = gains[name]
+
+    @lru_cache(maxsize=None)
+    def best_from(week, remaining):
+        if week > last or not remaining:
+            return 0.0, ()
+        best, schedule = best_from(week + 1, remaining)
+        for name in remaining:
+            gain = values[name].get(week, 0)
+            if gain <= 0:
+                continue
+            if week == gameweek and gain < CHIP_BARS[name]:
+                stop = available[name].state.stop_event
+                if not stop or stop - gameweek >= len(CHIP_BARS):
+                    continue
+            later, plan = best_from(week + 1, tuple(n for n in remaining if n != name))
+            if gain + later > best or (gain + later == best and gain >= CHIP_BARS[name]):
+                best, schedule = gain + later, ((name, week), *plan)
+        return best, schedule
+
+    return dict(best_from(gameweek, tuple(available))[1])
 
 
 def not_evaluated(state: ChipState, gameweek: int, why: str) -> Verdict:

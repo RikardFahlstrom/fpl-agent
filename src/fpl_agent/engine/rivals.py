@@ -36,6 +36,8 @@ PRIVATE_LEAGUE_TYPE = "x"
 # rivals the ownership signal stops being about anyone you are actually racing.
 DEFAULT_MAX_RIVALS = 50
 RIVAL_CONCURRENCY = 6
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -68,7 +70,7 @@ async def refresh_standings(conn: sqlite3.Connection, client: FPLClient, league:
     The cheap half of a rival capture, and the only writer of standings. Standings are
     public and never gated on a deadline - a table five days stale is not stale for want
     of a snapshot, it is stale because nothing asked - so this runs as part of every
-    capture, while the picks below stay behind the deadline window. Returns the rows
+    capture alongside the latest public picks. Returns the rows
     kept, so the picks capture can carry on from them.
     """
     league_id = league["id"]
@@ -108,6 +110,8 @@ async def refresh_standings(conn: sqlite3.Connection, client: FPLClient, league:
                 )
     results = [r for r in results if r.get("entry") != own_entry][:max_rivals]
     if results:
+        # Membership is current state. Preserve historical squads and standings.
+        conn.execute("DELETE FROM rival WHERE league_id = ?", (league_id,))
         conn.executemany(
             "INSERT OR REPLACE INTO rival VALUES (?, ?, ?, ?, ?, ?)",
             [(r["entry"], league_id, r.get("player_name"), r.get("entry_name"),
@@ -183,7 +187,8 @@ async def capture_league(conn: sqlite3.Connection, client: FPLClient, league: di
     captured = 0
     for entry_id, squad in await asyncio.gather(
             *(picks(r["entry"]) for r in results)):
-        if not squad:
+        if len(squad) != 15 or len({p["element"] for p in squad}) != 15:
+            logger.warning("Incomplete rival squad for GW%s", gameweek)
             continue
         conn.executemany(
             "INSERT OR REPLACE INTO rival_squad VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -287,16 +292,11 @@ async def _run(args) -> int:
             return 1
         own_entry = account.entry_id(client)
 
-        # The last finished gameweek, by the ledger: the same round `OwnershipSource`
-        # measures freshness against, so a capture here is what makes it fresh. The
-        # previous rule, the highest round holding actuals, could lag it by a backfill.
+        # Picks become public when the round opens, before it can be graded.
         gameweek = args.gameweek
         if gameweek is None:
-            finished = warehouse.gameweeks(conn, MODEL_VERSION).finished()
-            gameweek = finished[-1] if finished else None
-        if gameweek is None:
-            logger.error("no gameweek has finished yet, so there are no picks to capture")
-            return 1
+            entry = await client.get_manager_entry(own_entry)
+            gameweek = entry.get("current_event")
 
         leagues = capturable_leagues(
             await account.leagues(client), args.max_rivals, args.include_global)
@@ -305,12 +305,25 @@ async def _run(args) -> int:
             logger.error("no capturable leagues; all are global or above the rival cap")
             return 1
 
+        if gameweek is None:
+            for league in leagues:
+                await refresh_standings(conn, client, league, own_entry, args.max_rivals)
+            logger.info("No public picks yet")
+            return 0
+
+        complete = True
         for league in leagues:
-            await capture_league(conn, client, league, gameweek, args.max_rivals, own_entry)
+            captured = await capture_league(
+                conn, client, league, gameweek, args.max_rivals, own_entry)
+            expected = conn.execute(
+                "SELECT COUNT(*) FROM rival WHERE league_id = ?", (league["id"],)).fetchone()[0]
+            if captured < expected:
+                logger.warning("Only %s of %s rival squads refreshed", captured, expected)
+                complete = False
 
         ownership = league_ownership(conn, gameweek, [lg["id"] for lg in leagues])
         logger.info("%s players owned across your leagues in gw%s", len(ownership), gameweek)
-        return 0
+        return 0 if complete else 1
     finally:
         await client.close()
         conn.close()

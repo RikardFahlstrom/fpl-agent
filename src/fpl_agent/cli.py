@@ -7,6 +7,7 @@ work and are deliberately kept for anyone who prefers them; the docs name the
 `fpl-agent` form because it is the one that does not encode the package layout.
 """
 
+import logging
 import sys
 from typing import Callable, Optional
 
@@ -33,6 +34,7 @@ def _usage() -> str:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help"):
         print(_usage())

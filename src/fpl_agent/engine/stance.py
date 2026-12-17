@@ -65,12 +65,13 @@ class Stance:
         return min(1.0, (self.ownership or {}).get(element_id, 0.0))
 
     def to_dict(self) -> dict[str, Any]:
-        raw = asdict(self)
-        raw.pop("ownership")
-        return raw
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Stance":
+        # JSON object keys are strings. Restore player IDs before looking up exposure.
+        if raw.get("ownership"):
+            raw = dict(raw, ownership={int(i): value for i, value in raw["ownership"].items()})
         return cls(**raw)
 
     @property

@@ -94,7 +94,7 @@ class CaptainTests(GradingTestCase):
 class XITests(GradingTestCase):
 
     def test_the_best_legal_eleven_from_the_same_fifteen_is_the_yardstick(self):
-        benched = next(s for s in self.lineup.bench if s.element_type == 3)
+        benched = next(s for s in self.lineup.bench if s.element_type != 1)
         starter = next(s for s in self.lineup.xi if s.element_type == 3
                        and s.element_id not in (self.lineup.captain.element_id,))
         self.score(benched.element_id, 15)
@@ -162,6 +162,17 @@ class BenchTests(GradingTestCase):
 
 
 class PlanTests(GradingTestCase):
+
+    def test_chip_points_count_once_in_the_recommended_score(self):
+        scores = grading.actuals(self.conn, GAMEWEEK, self.everyone)
+        self.assertEqual(grading.lineup_points(self.lineup, scores), 12)
+        self.assertEqual(grading.lineup_points(self.lineup, scores, "bboost"), 16)
+        self.assertEqual(grading.lineup_points(self.lineup, scores, "3xc"), 13)
+        scores[self.lineup.captain.element_id] = grading.Actual(0, 0)
+        scores[self.lineup.vice.element_id] = grading.Actual(6, 90)
+        self.assertEqual(grading.lineup_points(self.lineup, scores, "3xc"),
+                         grading.lineup_points(self.lineup, scores) + 6)
+
 
     def test_the_plan_is_graded_against_doing_nothing(self):
         moves = self.built.moves

@@ -103,7 +103,7 @@ class PipelineTests(ScheduleTestCase):
         self.assertEqual(commands(plan)[:3], [
             "snapshot --force",
             "snapshot --backfill-only",
-            "project --horizon 3 --chips",
+            "project --horizon 4 --chips",
         ])
 
     def test_every_step_carries_a_reason(self):
@@ -114,22 +114,23 @@ class PipelineTests(ScheduleTestCase):
         self.settleable_gameweek(4)
         self.settleable_gameweek(5)
         plan = self.due()
-        self.assertEqual(commands(plan)[3:], [
-            "settle --gameweek 4 --learn",
-            "settle --gameweek 5 --learn",
+        self.assertEqual(commands(plan)[2:], [
+            "settle --gameweek 4 --learn --no-backfill",
+            "settle --gameweek 5 --learn --no-backfill",
+            "project --horizon 4 --chips", "rivals",
         ] + TAIL)
 
     def test_nothing_to_grade_is_a_skip_with_a_reason_rather_than_silence(self):
         plan = self.due()
         self.assertEqual(commands(plan), [
-            "snapshot --force", "snapshot --backfill-only", "project --horizon 3 --chips"] + TAIL)
+            "snapshot --force", "snapshot --backfill-only", "project --horizon 4 --chips", "rivals"] + TAIL)
         self.assertTrue(any("grad" in skip.reason for skip in plan.skipped),
                         plan.skipped)
 
     def test_an_unfinished_gameweek_is_never_planned_for_grading(self):
         # Gameweek 3 is projected from its own snapshot but is still being played.
         plan = self.due()
-        self.assertNotIn("settle --gameweek 3 --learn", commands(plan))
+        self.assertNotIn("settle --gameweek 3 --learn --no-backfill", commands(plan))
 
     def test_one_run_captures_grades_and_ranks_against_a_single_capture(self):
         self.settleable_gameweek(4)
@@ -138,21 +139,20 @@ class PipelineTests(ScheduleTestCase):
         self.assertEqual(commands(self.due()), [
             "snapshot --force",
             "snapshot --backfill-only",
-            "project --horizon 3 --chips",
-            "settle --gameweek 4 --learn",
+            "settle --gameweek 4 --learn --no-backfill",
+            "project --horizon 4 --chips",
             "rivals",
-            "recommend",
             "status",
         ] + TAIL)
 
     def test_it_ranks_however_far_off_the_deadline_is(self):
         self.kickoff(80)
-        self.assertIn("recommend", commands(self.due()))
+        self.assertIn("status", commands(self.due()))
 
     def test_it_ranks_ownership_once_the_capture_has_not_refreshed_it(self):
         self.kickoff(5)
         cmds = commands(self.due())
-        self.assertEqual(cmds[-len(TAIL) - 3:-len(TAIL)], ["rivals", "recommend", "status"])
+        self.assertEqual(cmds[-len(TAIL) - 2:-len(TAIL)], ["rivals", "status"])
 
 
 class TailTests(ScheduleTestCase):
@@ -177,7 +177,7 @@ class DeadlineTests(ScheduleTestCase):
     is: the capture and the grading happen either way."""
 
     def ranks(self, plan: schedule.Plan) -> bool:
-        return "recommend" in [step.command for step in plan.steps]
+        return "status" in [step.command for step in plan.steps]
 
     def test_a_far_deadline_still_ranks(self):
         self.kickoff(80)
@@ -273,31 +273,13 @@ class DeadlineTests(ScheduleTestCase):
 
 
 class PicksTests(ScheduleTestCase):
-    """The rival picks are refreshed once they fall behind.
-
-    Stale ownership - picks older than the last finished gameweek - is withheld from
-    the brief, so leaving them alone meant the Ownership line read "not shown" until
-    somebody remembered to refresh them.
-    """
-
-    def test_picks_behind_the_last_finished_gameweek_are_refreshed(self):
-        self.w.rivals(1)             # gameweeks 1 and 2 have finished; picks are from 1
-        self.conn.commit()
-        plan = self.due()
-        self.assertEqual(commands(plan)[:5], [
-            "snapshot --force", "snapshot --backfill-only", "project --horizon 3 --chips",
-            "rivals --standings-only", "rivals"])
-        [step] = [s for s in plan.steps if s.invocation == "rivals"]
-        self.assertIn("gameweek 1", step.reason)
-        self.assertIn("gameweek 2 has finished", step.reason)
-
-    def test_current_picks_are_a_skip_that_says_ownership_is_fresh(self):
-        self.w.rivals(2)
-        self.conn.commit()
-        plan = self.due()
-        self.assertNotIn("rivals", commands(plan))
-        self.assertTrue(any("ownership is fresh" in skip.reason for skip in plan.skipped),
-                        plan.skipped)
+    def test_current_and_stale_squads_are_refreshed_with_the_table_once(self):
+        for gameweek in (1, 2):
+            self.w.rivals(gameweek)
+            self.conn.commit()
+            commands_run = commands(self.due())
+            self.assertEqual(commands_run.count("rivals"), 1)
+            self.assertNotIn("rivals --standings-only", commands_run)
 
     def test_no_picks_at_all_with_a_known_league_are_captured(self):
         self.w.rivals(2)
@@ -311,7 +293,7 @@ class PicksTests(ScheduleTestCase):
         self.kickoff(5)
         cmds = commands(self.due())
         self.assertEqual(cmds.count("rivals"), 1)
-        self.assertLess(cmds.index("rivals"), cmds.index("recommend"))
+        self.assertLess(cmds.index("rivals"), cmds.index("status"))
 
     def test_a_missing_rival_is_behind_and_named(self):
         """Four of five rivals captured is not the field's ownership: the run refetches
@@ -357,14 +339,7 @@ class PicksTests(ScheduleTestCase):
 
 
 class StandingsTests(ScheduleTestCase):
-    """The league table is part of the capture, not of the ranking half (issue #49).
-
-    It went five days stale because `rivals` - standings and picks together - sat behind
-    the deadline window that exists for the picks. The table is public and one request,
-    so every capture refreshes it, as long as there is a league to refresh.
-    """
-
-    STEP = "rivals --standings-only"
+    STEP = "rivals"
 
     def known_league(self):
         self.w.rivals(2)
@@ -373,7 +348,7 @@ class StandingsTests(ScheduleTestCase):
     def test_the_capture_refreshes_the_table_after_projecting(self):
         self.known_league()
         self.assertEqual(commands(self.due())[:4], [
-            "snapshot --force", "snapshot --backfill-only", "project --horizon 3 --chips",
+            "snapshot --force", "snapshot --backfill-only", "project --horizon 4 --chips",
             self.STEP])
 
     def test_a_run_refreshes_it_once(self):
@@ -387,11 +362,8 @@ class StandingsTests(ScheduleTestCase):
         self.assertFalse(step.tolerated)
         self.assertTrue(step.reason)
 
-    def test_no_known_league_is_a_skip_that_says_what_records_one(self):
-        plan = self.due()
-        self.assertNotIn(self.STEP, commands(plan))
-        skip = [s for s in plan.skipped if "standings" in s.what][0]
-        self.assertIn("make rivals", skip.reason)
+    def test_first_run_discovers_the_configured_league(self):
+        self.assertIn(self.STEP, commands(self.due()))
 
     def test_an_unreadable_warehouse_skips_it_with_the_warehouses_reason(self):
         plan = schedule.due(now=NOW, settings=schedule.Settings(),
@@ -457,7 +429,7 @@ class ReadingTests(unittest.TestCase):
         plan = self.due()
         self.assertIsNone(plan.problem)
         self.assertEqual(commands(plan), [
-            "snapshot --force", "snapshot --backfill-only", "project --horizon 3 --chips"] + TAIL)
+            "snapshot --force", "snapshot --backfill-only", "project --horizon 4 --chips"] + TAIL)
 
     def test_grading_is_the_readings_answer_in_the_readings_order(self):
         plan = self.due(settleable=(4, 5))
@@ -467,13 +439,18 @@ class ReadingTests(unittest.TestCase):
     def test_the_deadline_is_judged_from_the_clock_passed_in(self):
         deadline = NOW + timedelta(hours=2)
         # The reading did not change; only the clock did.
-        self.assertIn("recommend", commands(self.due(deadline=deadline)))
-        self.assertNotIn("recommend", commands(self.due(now=NOW + timedelta(hours=3),
+        self.assertIn("status", commands(self.due(deadline=deadline)))
+        self.assertNotIn("status", commands(self.due(now=NOW + timedelta(hours=3),
                                                         deadline=deadline)))
+
+    def test_locked_at_the_exact_deadline(self):
+        plan = self.due(deadline=NOW, gameweek=3)
+        self.assertNotIn("status", commands(plan))
+        self.assertIn("is locked", plan.notes[0])
 
     def test_a_deadline_gone_by_a_minute_reads_as_gone(self):
         plan = self.due(deadline=NOW - timedelta(minutes=1))
-        self.assertNotIn("recommend", commands(plan))
+        self.assertNotIn("status", commands(plan))
         self.assertTrue(any("passed 1h ago" in skip.reason for skip in plan.skipped),
                         plan.skipped)
 
@@ -484,7 +461,7 @@ class ReadingTests(unittest.TestCase):
     def test_a_problem_makes_the_reading_unreadable_whatever_else_it_carries(self):
         plan = self.due(problem="x", settleable=(4,), league_known=True)
         self.assertEqual(plan.problem, "x")
-        self.assertNotIn("settle --gameweek 4 --learn", commands(plan))
+        self.assertNotIn("settle --gameweek 4 --learn --no-backfill", commands(plan))
         self.assertNotIn("rivals --standings-only", commands(plan))
 
 
@@ -560,8 +537,8 @@ class RenderTests(ScheduleTestCase):
         ranked = schedule.render(self.due(), one_line=True)
         self.kickoff(-5)
         locked = schedule.render(self.due(), one_line=True)
-        self.assertIn("now: 7 steps due", ranked)
-        self.assertIn("now: 4 steps due", locked)
+        self.assertIn("now: 6 steps due", ranked)
+        self.assertIn("now: 5 steps due", locked)
 
 
 class RecordingExecutor:
@@ -670,8 +647,8 @@ class ExecutorTests(unittest.TestCase):
     def test_it_calls_the_console_script_the_way_the_shell_does(self):
         executor = schedule.SubprocessExecutor(agent=Path(".venv/bin/fpl-agent"))
         self.assertEqual(
-            executor.argv(schedule.Step("settle", ("--gameweek", "3", "--learn"), "")),
-            [".venv/bin/fpl-agent", "settle", "--gameweek", "3", "--learn"])
+            executor.argv(schedule.Step("settle", ("--gameweek", "3", "--learn --no-backfill"), "")),
+            [".venv/bin/fpl-agent", "settle", "--gameweek", "3", "--learn --no-backfill"])
 
     def test_the_default_warehouse_is_not_named_on_the_command_line(self):
         executor = schedule.SubprocessExecutor(agent=Path("fpl-agent"),
@@ -740,7 +717,7 @@ class SummariseTests(ScheduleTestCase):
         if "ready to grade" in summary:
             self.assertTrue(any(step.command == "settle" for step in plan.steps))
         if "deadline in" in summary:
-            self.assertTrue(any(step.command == "recommend" for step in plan.steps))
+            self.assertTrue(any(step.command == "status" for step in plan.steps))
 
 
 class CommandTests(ScheduleTestCase):
@@ -771,6 +748,25 @@ class CommandTests(ScheduleTestCase):
             code = schedule.main(argv)
         return code, out.getvalue(), err.getvalue()
 
+    def test_live_run_grades_a_newly_finished_round_before_projecting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._db(tmp)
+            def capture(step):
+                if step.invocation == "snapshot --force":
+                    with sqlite3.connect(path) as db:
+                        db.execute("UPDATE fixture SET finished = 1 WHERE event = 3")
+                return 0
+            with redirect_stdout(io.StringIO()):
+                result = schedule.run_live(path, capture)
+            self.assertEqual([r.step.command for r in result.results[:4]],
+                             ["snapshot", "snapshot", "settle", "project"])
+            self.assertEqual(result.results[2].step.gameweek, 3)
+
+    def test_failed_backfill_never_grades_incomplete_data(self):
+        result = schedule.run_live("unused", lambda step: 5 if "--backfill-only" in step.args else 0)
+        self.assertEqual(result.exit_code, 5)
+        self.assertEqual(len(result.results), 2)
+
     def test_a_dry_run_prints_the_plan_and_exits_zero(self):
         self.kickoff(5)
         with tempfile.TemporaryDirectory() as tmp:
@@ -779,7 +775,7 @@ class CommandTests(ScheduleTestCase):
             code, out, _ = self._run(["--dry-run", "--db", str(path)])
             self.assertEqual((path.stat().st_mtime_ns, path.stat().st_size), before)
         self.assertEqual(code, 0)
-        self.assertIn("recommend", out)
+        self.assertIn("status", out)
 
     def test_a_dry_run_on_a_host_with_no_warehouse_still_plans_the_capture(self):
         with tempfile.TemporaryDirectory() as tmp:
