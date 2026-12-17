@@ -193,7 +193,7 @@ logs/                the gameweek briefs, and actions.jsonl: decisions taken, ap
 first `fpl-agent settle --learn`; both are tracked once they exist.
 
 `data/fpl.db` and `fpl-agent.ini` are gitignored. Conventions and invariants are in
-[CLAUDE.md](CLAUDE.md) and the roadmap in [docs/PLAN.md](docs/PLAN.md).
+[AGENTS.md](AGENTS.md) and the roadmap in [docs/PLAN.md](docs/PLAN.md).
 
 ## Licence
 

@@ -8,32 +8,29 @@ wire it reads through. `learnings/` and `logs/` are the committed reasoning trai
 
 ## Commands
 
-**`make now` is the only entry point, and it runs one job.** It captures first, settles any
-gameweek that can be graded, refreshes every number, then produces the Instructions - always,
-with the hours to the deadline a caveat and not a gate, and a locked gameweek said to be
-locked. Safe to run any number of times. `make status` is the read-only twin, ending on a
-`next:` line. `make -n` or the `##` comments in the Makefile list the rest.
+**Run the full workflow from the repository root with `make now`.**
 
-Every other target is a step, and the order matters: actuals feed the projection's rates,
-rivals must exist before ownership means anything, and `settle` reads `finished` from the
-warehouse, so fixtures must be re-snapshotted before a gameweek can be graded. **Bare
-`make` captures live** — the first target is `snapshot`. `/fpl-deadline` and `/fpl-settle`
-wrap the two hand-driven moments, before a deadline and after a gameweek, with what to check
-and when not to act. Nothing here ever executes transfers.
+`now` is the default Make target, so bare `make` also starts a live run. The job captures
+current data, refreshes inputs that are due, settles eligible gameweeks, and generates the
+brief. The brief flags a locked gameweek and explains when Instructions are unavailable.
+See `docs/SCHEDULING.md` for step order and skip conditions.
+
+`make status` is read-only and ends with a `next:` line. Check its warnings even when the
+run exits successfully. The `##` comments in `Makefile` list the other targets.
+Use `/fpl-deadline` before a deadline and `/fpl-settle` after a gameweek. Transfers are
+made by hand.
 
 ## Verify the effect, not the invocation
 
-Every serious bug in this project so far was code that reported success for something that
-did not happen: a preflight announced the squad would be captured, then nothing logged in;
-settling an unplayed gameweek scored 651 players against actuals that did not exist;
-unowned players were labelled "unknown ownership" and dropped at exactly the point the
-edge lives. After any change, run it against real data and read the output for the thing
-you wanted, not the exit code.
+Check the output or warehouse state for the result you expect. Past bugs reported success
+without capturing the squad, graded unfinished gameweeks, or treated 0% rival ownership
+as unknown. For code changes, run `make test` and `make lint`. Verify behavior against live
+FPL data when the change depends on it.
 
 ## Invariants
 
-- **Read scoring weights from `game_config`.** FPL changes them between seasons;
-  `defensive_contribution` is new this year. See `engine/scoring.py`.
+- **Read scoring weights from `game_config`.** FPL can change them between seasons.
+  See `engine/scoring.py`.
 - **Bump `MODEL_VERSION` (`engine/projection.py`) on any change that moves projections.**
   Both versions then sit in the warehouse and can be compared.
 - **Grade a gameweek only once it has finished.** Absence of an actual is a zero only
@@ -62,5 +59,5 @@ you wanted, not the exit code.
 
 ## Plan Mode
 
-- Make the plan extremely concise. Sacrifice grammar for the sake of concision.
-- At the end of each plan, give me a list of unresolved questions to answer, if any.
+- Keep plans short and scannable.
+- End each plan with the unresolved questions that need my answer, if any.
