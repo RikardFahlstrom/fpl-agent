@@ -29,6 +29,9 @@ FPL data when the change depends on it.
 
 ## Invariants
 
+- **Read [FPL rules](docs/FPL_RULES.md) before advising on chips, transfers or
+  deadlines, or changing their logic.** Verify the current season, entry state
+  and published deadlines against FPL. Treat dated examples as historical.
 - **Read scoring weights from `game_config`.** FPL can change them between seasons.
   See `engine/scoring.py`.
 - **Bump `MODEL_VERSION` (`engine/projection.py`) on any change that moves projections.**

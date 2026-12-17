@@ -262,8 +262,8 @@ class BriefTests(StanceTestCase):
         self.standings(owner_rank=2, owner_points=50, leader_points=400)
         row = self.stance_row()
         self.assertIn("Chase - 2 of 3 in Test league, 350 points behind the leader", row)
-        self.assertIn("Effect: on moves, without it the advice would be", row)
-        self.assertIn("P23 in for", row)
+        self.assertIn("Effect: league adjustment", row)
+        self.assertIn("P27", self.evaluate().instructions.calendar[0]["purchases"])
 
     def test_leading_says_protect(self):
         self.rivals_hold(23)
@@ -278,7 +278,9 @@ class BriefTests(StanceTestCase):
         self.rivals_hold(23)
         self.standings(owner_rank=2, owner_points=150)
         built = self.evaluate().instructions
-        again = instructions.Instructions.from_payload(built.to_payload())
+        import json
+        again = instructions.Instructions.from_payload(json.loads(json.dumps(built.to_payload())))
+        self.assertEqual(again.stance.eo(23), built.stance.eo(23))
         self.assertEqual(again.stance.to_dict(), built.stance.to_dict())
         self.assertEqual(again.effect, built.effect)
 

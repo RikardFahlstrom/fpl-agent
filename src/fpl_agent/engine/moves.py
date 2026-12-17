@@ -8,7 +8,7 @@ from the same fixture run, or one upgrade that only fits the budget if a second 
 sold - and a ranking of single swaps cannot see that.
 
 The search is `squad.best_squad`, the exact MILP, run once per transfer count with
-`max_changes`: for each k, the best legal squad reachable with at most k players changed,
+`max_changes`: for each k, the best legal squad reachable with exactly k players changed,
 over the held squad's own budget (selling prices, not purchase prices). Every option is
 then scored the same way, as the squad's objective over the horizon - its best legal XI
 plus the discounted bench - minus the held squad's, minus the hits. The options always
@@ -33,8 +33,6 @@ from .projection import MODEL_VERSION, stored_horizon
 from .stance import Stance
 from .warehouse import Capture
 
-#: Paid transfers a plan may make beyond the free ones. A chip lifts it.
-HIT_CAP = 2
 #: FPL's standing price of a transfer beyond the free ones, when a capture recorded none.
 DEFAULT_HIT = 4
 
@@ -86,7 +84,7 @@ class Option:
 class MovePlan:
     free_transfers: int
     hit_price: int
-    hit_cap: Optional[int]          # None under a transfer chip: hits do not apply
+    hit_cap: Optional[int]          # None searches the full squad
     bar: float
     weeks: int
     chip: Optional[str]
@@ -147,12 +145,12 @@ def _pair(held_out: list[squads.Candidate], bought: list[squads.Candidate]
 
 
 def plan(conn: sqlite3.Connection, holding: held.HeldSquad, capture: Capture, *,
-         bar: float, weeks: int = 3, hit_cap: Optional[int] = HIT_CAP,
+         bar: float, weeks: int = 3, hit_cap: Optional[int] = None,
          chip: Optional[str] = None, bench_boost: bool = False,
          stance: Optional[Stance] = None, model_version: str = MODEL_VERSION) -> MovePlan:
     """The best transfer plan for the capture's gameweek.
 
-    `hit_cap` None is no cap, for a plan made while a chip is being played. `chip` names a
+    `hit_cap` defaults to no cap. `chip` names a
     transfer chip being played in the plan (free hit, wildcard): hits are free and the
     squad is rebuilt without a limit on changes, as for one already active on the capture.
     `bench_boost` values the bench in full for the target gameweek, which is what a bench
@@ -227,8 +225,6 @@ def plan(conn: sqlite3.Connection, holding: held.HeldSquad, capture: Capture, *,
         sold = [c for c in base if c.element_id not in {p.element_id for p in found.players}]
         paid = 0 if chip else max(0, len(bought) - free)
         adjusted = found.objective - now.objective
-        if adjusted <= 1e-9:
-            return None         # a swap that changes nothing is not an option
         gross = squad_of([plain[c.element_id] for c in found.players]).objective \
             - now_plain.objective
         return Option(len(bought), paid * price, round(gross, 2),
@@ -237,19 +233,22 @@ def plan(conn: sqlite3.Connection, holding: held.HeldSquad, capture: Capture, *,
                             [plain[c.element_id] for c in bought]))
 
     found: dict[int, Option] = {}
-    limits = [None] if chip else range(1, 16 if cap is None else min(15, free + cap) + 1)
+    maximum = len(owned)
+    if holding.remaining_transfers is not None:
+        maximum = min(maximum, holding.remaining_transfers)
+    if cap is not None:
+        maximum = min(maximum, free + cap)
+    limits = [None] if chip else range(1, maximum + 1)
     for limit in limits:
         try:
             best = squads.best_squad(pool, holding.budget, holding.team_limit,
-                                     base=owned, max_changes=limit)
+                                     base=owned, max_changes=limit, exact_changes=True)
         except RuntimeError as e:
             raise NotProven(str(e)) from e
         if best is None:
             continue
         choice = option(best)
-        if choice and (choice.transfers not in found
-                       or choice.score + choice.hit_cost
-                       > found[choice.transfers].score + found[choice.transfers].hit_cost):
+        if choice and choice.score + choice.hit_cost > 0:
             found[choice.transfers] = choice
     options = (Option(0, 0, 0.0, 0.0, 0.0, ()), *(found[k] for k in sorted(found)))
     chosen = max(options, key=lambda o: (o.score, -o.transfers))

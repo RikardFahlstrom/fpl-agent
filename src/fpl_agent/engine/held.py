@@ -150,6 +150,13 @@ class HeldSquad:
     chips: tuple[ChipState, ...]         # FPL's `my-team` chip payload, parsed
     team_limit: int                      # FPL's `squad_team_limit`
     entry_id: Optional[int] = None       # the FPL entry the capture logged in as
+    remaining_transfers: Optional[int] = None
+    opening_allowance: Optional[int] = None
+    transfers_made: int = 0
+    unlimited: bool = False
+    previous_free_hit: bool = False
+    restored_sales: Optional[dict[int, int]] = None
+    restored_bank: Optional[int] = None
 
     @property
     def xi(self) -> tuple[HeldPlayer, ...]:
@@ -210,6 +217,27 @@ def team_limit(conn: sqlite3.Connection) -> int:
     return int(json.loads(row["rules"]).get("squad_team_limit", DEFAULT_TEAM_LIMIT))
 
 
+def previous_sales(conn, capture, entry, context):
+    """Match the previous deadline squad to a saved purchase basis before reverting a Free Hit."""
+    ids = set(json.loads(context["previous_players"] or "[]"))
+    if len(ids) != 15 or context["previous_bank"] is None:
+        return None
+    # A previous Free Hit cannot be followed by another. For an ordinary week
+    # the last matching pre-transfer capture preserves the original purchase prices.
+    for (prior,) in conn.execute(
+            """SELECT s.id FROM snapshot s JOIN my_state m ON m.snapshot_id=s.id
+               WHERE s.id<? AND m.entry_id=? AND s.gameweek IN (?,?)
+               AND (s.gameweek<>? OR m.transfers_made=0) ORDER BY s.id DESC""",
+            (capture.id, entry, capture.gameweek, capture.gameweek - 1, capture.gameweek)):
+        basis = list(conn.execute(
+            """SELECT element_id, purchase_price, now_cost FROM my_squad m
+               JOIN player_snapshot ps USING(element_id)
+               WHERE m.snapshot_id=? AND ps.snapshot_id=?""", (prior, capture.id)))
+        if {i for i, _, _ in basis} == ids and all(buy is not None for _, buy, _ in basis):
+            return {i: min(now, buy + (now - buy) // 2) for i, buy, now in basis}
+    return None
+
+
 def read(conn: sqlite3.Connection, capture: Capture) -> Optional[HeldSquad]:
     """The capture's held squad, or None when it logged no squad (a market-only capture)."""
     rows = conn.execute(
@@ -221,15 +249,46 @@ def read(conn: sqlite3.Connection, capture: Capture) -> Optional[HeldSquad]:
         return None
     state = conn.execute("SELECT * FROM my_state WHERE snapshot_id = ?",
                          (capture.id,)).fetchone()
+    settings = conn.execute(
+        "SELECT settings FROM game_config ORDER BY captured_at DESC LIMIT 1").fetchone()
+    cap = json.loads(settings["settings"]).get("transfers_cap") if settings else None
+    made = state["transfers_made"] if state and "transfers_made" in state.keys() else None
+    context = None
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='transfer_context'").fetchone():
+        context = conn.execute("SELECT * FROM transfer_context WHERE snapshot_id=?",
+                               (capture.id,)).fetchone()
+    chips = chip_states(state["chips"] if state else None)
+    unlimited = bool(context and context["status"] == "unlimited"
+                     and not any(c.status == "active" and c.suspends_hits for c in chips))
+    opening = context["opening_allowance"] if context else None
+    if opening is None and state and any(c.status == "active" and c.suspends_hits for c in chips):
+        earlier = conn.execute(
+            """SELECT opening_allowance FROM transfer_context t JOIN snapshot s ON s.id=t.snapshot_id
+               JOIN my_state m ON m.snapshot_id=s.id WHERE s.id<? AND s.gameweek=?
+               AND m.entry_id=? AND opening_allowance IS NOT NULL ORDER BY s.id LIMIT 1""",
+            (capture.id, capture.gameweek, state["entry_id"])).fetchone() if context else None
+        opening = earlier[0] if earlier else None
+    free = state["free_transfers"] if state else None
+    if unlimited:
+        free = 15
+    elif free is None and opening is not None:
+        free = opening
     return HeldSquad(
+        opening_allowance=opening, transfers_made=made or 0, unlimited=unlimited,
+        previous_free_hit=bool(context and context["previous_chip"] == "freehit"),
+        restored_bank=context["previous_bank"] if context else None,
+        restored_sales=(previous_sales(conn, capture, state["entry_id"], context)
+                        if context and state and (made or any(c.name=="freehit" and c.status=="active" for c in chips))
+                        else None),
+        remaining_transfers=max(0, cap - (made or 0)) if cap is not None else None,
         snapshot_id=capture.id,
         players=tuple(HeldPlayer(r["element_id"], r["web_name"], r["team_id"],
                                  r["element_type"], r["position"],
                                  r["selling_price"] or 0, r["multiplier"])
                       for r in rows),
         bank=(state["bank"] if state and state["bank"] is not None else 0),
-        free_transfers=state["free_transfers"] if state else None,
+        free_transfers=free,
         transfer_cost=state["transfer_cost"] if state else None,
-        chips=chip_states(state["chips"] if state else None),
+        chips=chips,
         team_limit=team_limit(conn),
         entry_id=state["entry_id"] if state else None)

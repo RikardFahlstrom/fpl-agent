@@ -12,7 +12,7 @@ a squad it never captured. All of it was syntactically perfect, and a linter see
 none of it. `status` is the cheap thing that asks whether the warehouse means what
 it says: read-only, authenticates against nothing, a third of a second.
 
-Blocking rules, in the spirit of `test-before-commit.py`: this must be hard to
+Blocking rules: this must be hard to
 make block for the wrong reason, because a hook that interrupts for a condition
 you cannot act on gets switched off, and then it protects nothing.
 

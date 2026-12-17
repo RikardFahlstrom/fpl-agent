@@ -66,6 +66,21 @@ class SettleTests(unittest.TestCase):
             "INSERT OR REPLACE INTO player_gameweek (element_id, round, total_points, "
             "minutes, raw) VALUES (?,?,?,90,'{}')", (element_id, gameweek, points))
 
+    def test_double_gameweek_keeps_both_fixtures_and_grades_one_combined_score(self):
+        from fpl_agent.engine import grading
+        snapshot = self._snapshot()
+        self._fixtures(2)
+        self._round_was_fetched(2)
+        self._player(900)
+        self._projection(snapshot, 900, 2, 7)
+        history = [dict(element=900, round=2, fixture=f, minutes=m, total_points=pts)
+                   for f, m, pts in [(201, 60, 3), (202, 90, 8)]]
+        for _ in range(2):
+            storage.record_player_gameweeks(self.conn, history)
+        self.assertEqual(grading.actuals(self.conn, 2, [900])[900], grading.Actual(11, 150))
+        self.assertEqual(settle.settle_gameweek(self.conn, 2), 1)
+        self.assertEqual(self.conn.execute("SELECT actual_points FROM outcome").fetchone()[0], 11)
+
     def _fixtures(self, gameweek, finished=True):
         self.conn.execute(
             "INSERT OR REPLACE INTO fixture VALUES (?,?,1,2,3,3,NULL,NULL,NULL,?,'{}')",

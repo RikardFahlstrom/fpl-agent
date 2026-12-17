@@ -165,6 +165,8 @@ def hedge(conn: sqlite3.Connection, weeks: int = HORIZON_GAMEWEEKS,
     if holding is None:
         raise LookupError(
             "no squad captured; an authenticated snapshot is needed to hedge")
+    if holding.remaining_transfers is not None and not holding.active_transfer_chip and not holding.unlimited:
+        max_transfers = min(max_transfers, holding.remaining_transfers)
     league_ids = config.rival_leagues()
     place = standing(conn, holding.entry_id, league_ids)
     context = recommend.transfer_context(conn)
@@ -185,7 +187,7 @@ def hedge(conn: sqlite3.Connection, weeks: int = HORIZON_GAMEWEEKS,
 
     market = conn.execute(
         """SELECT ps.element_id, ps.now_cost, p.web_name, p.element_type, p.team_id,
-                   ps.status
+                   ps.status, json_extract(ps.raw, '$.can_select') AS selectable
             FROM player_snapshot ps JOIN player p ON p.element_id = ps.element_id
             WHERE ps.snapshot_id = ?""", (capture.id,)).fetchall()
     status = {r["element_id"]: r["status"] for r in market}
@@ -204,7 +206,7 @@ def hedge(conn: sqlite3.Connection, weeks: int = HORIZON_GAMEWEEKS,
                               r["element_type"], r["now_cost"],
                               totals.get(r["element_id"], 0.0))
              for r in market if r["element_id"] not in owned
-             and r["status"] in held.BUYABLE and r["element_id"] in totals]
+             and r["status"] in held.BUYABLE and r["selectable"] != 0 and r["element_id"] in totals]
     names = {c.element_id: c.name for c in pool}
     behind = bool(place and place.behind)
 
@@ -342,9 +344,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     conn = storage.connect(args.db)
     try:
         try:
+            warehouse.require_open_deadline(conn)
             result = hedge(conn, args.weeks, args.max_transfers, args.player,
                            args.targets)
-        except HorizonMissing as missing:
+        except (LookupError, HorizonMissing) as missing:
             print(f"\nCannot hedge: {missing}", file=sys.stderr)
             return 1
         print(render(result))

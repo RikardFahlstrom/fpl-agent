@@ -87,18 +87,27 @@ class HitTests(MovesTestCase):
         for option in plan.options:
             self.assertAlmostEqual(option.net, option.gross - option.hit_cost, places=2)
 
-    def test_the_default_cap_is_two_hits_over_the_banked_free_transfers(self):
-        self.better(23, 27, 31, 19, 3, 7, xp=3.0)
+    def test_more_than_two_paid_transfers_can_win(self):
+        self.better(23, 27, 31, 22, 26, 30, 20, 24, xp=6.0)
         self.state(free_transfers=2)
         plan = self.plan()
-        self.assertEqual(plan.hit_cap, 2)
-        self.assertEqual(max(o.transfers for o in plan.options), 4)   # 2 free + 2 hits
+        self.assertIsNone(plan.hit_cap)
+        self.assertGreater(plan.chosen.transfers, 4)
+        self.assertEqual(plan.chosen.hit_cost, 4 * (plan.chosen.transfers - 2))
+
+    def test_transfers_already_made_reduce_the_fpl_limit(self):
+        self.better(23, 27, 31, xp=6.0)
+        self.conn.execute("""UPDATE game_config SET settings = '{"transfers_cap":20}'""")
+        self.conn.execute("UPDATE my_state SET transfers_made = 19")
+        self.assertEqual(self.plan().chosen.transfers, 1)
+        self.conn.execute("UPDATE my_state SET transfers_made = 20")
+        self.assertEqual(self.plan().chosen.transfers, 0)
 
     def test_no_free_transfer_means_every_move_pays(self):
         self.better(23, 27, 31, xp=3.0)
         self.state(free_transfers=0)
         plan = self.plan()
-        self.assertEqual(max(o.transfers for o in plan.options), 2)
+        self.assertEqual(plan.chosen.transfers, 3)
         self.assertTrue(all(o.hit_cost == 4 * o.transfers for o in plan.options))
 
     def test_a_smaller_cap_offers_fewer_moves(self):
@@ -193,8 +202,8 @@ class ProofTests(MovesTestCase):
         from fpl_agent.engine.projection import MODEL_VERSION
         self.better(23, xp=3.0)
         capture = warehouse.latest(self.conn)
-        with mock.patch.object(squads, "best_squad",
-                               side_effect=RuntimeError("time limit reached")):
+        from fpl_agent.engine import strategy
+        with mock.patch.object(strategy, "compare", side_effect=moves.NotProven("time limit")):
             built = instructions.build(self.conn, capture.gameweek, MODEL_VERSION,
                                        held.read(self.conn, capture), capture=capture)
         self.assertIsNone(built.plan)

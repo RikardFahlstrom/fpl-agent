@@ -25,6 +25,35 @@ from typing import Any, Iterable, Optional
 
 DEFAULT_DB_PATH = Path("data/fpl.db")
 
+PLAYER_FIXTURES = """
+CREATE TABLE IF NOT EXISTS player_gameweek (
+    element_id                 INTEGER NOT NULL REFERENCES player(element_id),
+    round                      INTEGER NOT NULL,
+    fixture_id                 INTEGER NOT NULL DEFAULT 0,
+    opponent_team              INTEGER,
+    was_home                   INTEGER,
+    minutes                    INTEGER,
+    total_points               INTEGER,
+    goals_scored               INTEGER,
+    assists                    INTEGER,
+    clean_sheets               INTEGER,
+    goals_conceded             INTEGER,
+    bonus                      INTEGER,
+    bps                        INTEGER,
+    starts                     INTEGER,
+    expected_goals             REAL,
+    expected_assists           REAL,
+    expected_goal_involvements REAL,
+    expected_goals_conceded    REAL,
+    defensive_contribution     INTEGER,
+    value                      INTEGER,
+    selected                   INTEGER,
+    transfers_balance          INTEGER,
+    raw                        TEXT NOT NULL,
+    PRIMARY KEY (element_id, round, fixture_id)
+);
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshot (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -32,6 +61,22 @@ CREATE TABLE IF NOT EXISTS snapshot (
     gameweek    INTEGER,
     kind        TEXT NOT NULL DEFAULT 'manual',
     deadline_time TEXT
+);
+
+CREATE TABLE IF NOT EXISTS event_deadline (
+    snapshot_id INTEGER REFERENCES snapshot(id),
+    gameweek INTEGER,
+    deadline_time TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, gameweek)
+);
+
+CREATE TABLE IF NOT EXISTS transfer_context (
+    snapshot_id INTEGER PRIMARY KEY REFERENCES snapshot(id),
+    opening_allowance INTEGER,
+    status TEXT,
+    previous_chip TEXT,
+    previous_bank INTEGER,
+    previous_players TEXT
 );
 
 CREATE TABLE IF NOT EXISTS team (
@@ -92,32 +137,7 @@ CREATE TABLE IF NOT EXISTS fixture (
     raw               TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS player_gameweek (
-    element_id                 INTEGER NOT NULL REFERENCES player(element_id),
-    round                      INTEGER NOT NULL,
-    fixture_id                 INTEGER,
-    opponent_team              INTEGER,
-    was_home                   INTEGER,
-    minutes                    INTEGER,
-    total_points               INTEGER,
-    goals_scored               INTEGER,
-    assists                    INTEGER,
-    clean_sheets               INTEGER,
-    goals_conceded             INTEGER,
-    bonus                      INTEGER,
-    bps                        INTEGER,
-    starts                     INTEGER,
-    expected_goals             REAL,
-    expected_assists           REAL,
-    expected_goal_involvements REAL,
-    expected_goals_conceded    REAL,
-    defensive_contribution     INTEGER,
-    value                      INTEGER,
-    selected                   INTEGER,
-    transfers_balance          INTEGER,
-    raw                        TEXT NOT NULL,
-    PRIMARY KEY (element_id, round)
-);
+""" + PLAYER_FIXTURES + """
 
 CREATE TABLE IF NOT EXISTS game_config (
     captured_at TEXT PRIMARY KEY,
@@ -146,7 +166,8 @@ CREATE TABLE IF NOT EXISTS my_state (
     squad_value     INTEGER,
     free_transfers  INTEGER,
     transfer_cost   INTEGER,
-    chips           TEXT
+    chips           TEXT,
+    transfers_made  INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS projection (
@@ -327,6 +348,7 @@ def _i(value: Any) -> Optional[int]:
 _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("projection", "difficulties", "TEXT"),
     ("snapshot", "deadline_time", "TEXT"),
+    ("my_state", "transfers_made", "INTEGER"),
 )
 
 
@@ -337,6 +359,21 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
 
 
+def _migrate_player_fixtures(conn: sqlite3.Connection) -> None:
+    """Keep both matches of a double gameweek. Rebuild the old key atomically."""
+    key = [r["name"] for r in conn.execute("PRAGMA table_info(player_gameweek)") if r["pk"]]
+    if key != ["element_id", "round"]:
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("ALTER TABLE player_gameweek RENAME TO old_player_gameweek")
+        conn.execute(PLAYER_FIXTURES)
+        conn.execute("UPDATE old_player_gameweek SET fixture_id=0 WHERE fixture_id IS NULL")
+        conn.execute("INSERT INTO player_gameweek SELECT * FROM old_player_gameweek")
+        conn.execute("DROP TABLE old_player_gameweek")
+        conn.execute("CREATE INDEX idx_player_gameweek_round ON player_gameweek(round)")
+
+
 def connect(path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     """Open the warehouse, creating the file and schema if absent."""
     path = Path(path)
@@ -345,6 +382,7 @@ def connect(path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    _migrate_player_fixtures(conn)
     _add_missing_columns(conn)
     conn.commit()
     return conn
@@ -445,6 +483,9 @@ def create_snapshot(conn: sqlite3.Connection, bootstrap: dict, kind: str = "manu
         "VALUES (?, ?, ?, ?)",
         (_now(), gameweek, kind, deadline_time),
     )
+    conn.executemany("INSERT INTO event_deadline VALUES (?,?,?)",
+                     [(cur.lastrowid, e["id"], e["deadline_time"])
+                      for e in bootstrap.get("events") or [] if e.get("deadline_time")])
     return cur.lastrowid
 
 
@@ -581,7 +622,7 @@ def record_player_gameweeks(conn: sqlite3.Connection, history: Iterable[dict]) -
     rows = []
     for h in history:
         rows.append((
-            h["element"], h["round"], h.get("fixture"), h.get("opponent_team"),
+            h["element"], h["round"], h.get("fixture") or 0, h.get("opponent_team"),
             1 if h.get("was_home") else 0, _i(h.get("minutes")), _i(h.get("total_points")),
             _i(h.get("goals_scored")), _i(h.get("assists")), _i(h.get("clean_sheets")),
             _i(h.get("goals_conceded")), _i(h.get("bonus")), _i(h.get("bps")),
@@ -590,6 +631,9 @@ def record_player_gameweeks(conn: sqlite3.Connection, history: Iterable[dict]) -
             _i(h.get("defensive_contribution")), _i(h.get("value")), _i(h.get("selected")),
             _i(h.get("transfers_balance")), json.dumps(h, sort_keys=True),
         ))
+    # Replace any legacy round-only placeholder once FPL supplies real fixture IDs.
+    conn.executemany("DELETE FROM player_gameweek WHERE element_id=? AND round=? AND fixture_id=0",
+                     [(row[0], row[1]) for row in rows if row[2]])
     conn.executemany(
         "INSERT OR REPLACE INTO player_gameweek VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         rows,
@@ -598,7 +642,7 @@ def record_player_gameweeks(conn: sqlite3.Connection, history: Iterable[dict]) -
 
 
 def record_my_team(conn: sqlite3.Connection, snapshot_id: int, entry_id: Optional[int],
-                   my_team: dict) -> int:
+                   my_team: dict, previous: Optional[dict] = None) -> int:
     """Store the authenticated squad: selling prices and free transfers exist nowhere else."""
     picks = my_team.get("picks") or []
     conn.executemany(
@@ -611,11 +655,17 @@ def record_my_team(conn: sqlite3.Connection, snapshot_id: int, entry_id: Optiona
     transfers = my_team.get("transfers") or {}
     limit, made = _i(transfers.get("limit")), _i(transfers.get("made"))
     free = None if limit is None else max(0, limit - (made or 0))
+    previous = previous or {}
     conn.execute(
-        "INSERT OR REPLACE INTO my_state VALUES (?,?,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO transfer_context VALUES (?,?,?,?,?,?)",
+        (snapshot_id, limit, transfers.get("status"), previous.get("active_chip"),
+         (previous.get("entry_history") or {}).get("bank"),
+         json.dumps([p["element"] for p in previous.get("picks") or []])))
+    conn.execute(
+        "INSERT OR REPLACE INTO my_state VALUES (?,?,?,?,?,?,?,?)",
         (snapshot_id, entry_id, _i(transfers.get("bank")), _i(transfers.get("value")),
          free, _i(transfers.get("cost")),
-         json.dumps(my_team.get("chips") or [], sort_keys=True)),
+         json.dumps(my_team.get("chips") or [], sort_keys=True), made),
     )
     return len(picks)
 

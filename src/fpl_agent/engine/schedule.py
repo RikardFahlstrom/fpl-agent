@@ -40,7 +40,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Optional
@@ -55,7 +55,7 @@ from .warehouse import (OwnershipSource, firm_caveat, gameweeks, last_kickoff,
 JOB = "now"
 
 # The horizon `project` is asked for, everywhere a scheduled job asks for it.
-PROJECTION_HORIZON = 3
+PROJECTION_HORIZON = 4
 
 EXIT_OK = 0
 # Another run holds the lock. Its own code, since 1-8 belong to other commands.
@@ -230,78 +230,21 @@ def read_warehouse(path: Path | str) -> Reading:
 # The steps, each named once
 # --------------------------------------------------------------------------
 
-def _capture(settings: Settings, warehouse: Reading) -> tuple[list[Step], list[Skipped]]:
-    """Snapshot, backfill, project, then refresh the league table and the rival picks.
-
-    These used to be gated separately, so the ordinary state of the warehouse between
-    Tuesday and Friday was a snapshot with no projections: the thing `status` calls an
-    inconsistency and exits 7 for, produced nightly. Projecting is cheap and reads only
-    what the capture just stored, so a capture is not finished until it has been
-    projected.
-
-    The standings are the other half of `rivals` and rode along behind that window,
-    which is how the table sat five days stale before a decision (issue #49). They are
-    one public request and never gated on a deadline, so they belong here - once a
-    league is known to refresh, which the first full `rivals` run records.
-    """
-    steps = [
-        Step("snapshot", ("--force",),
-             "prices, ownership and the squad are current-state only; a day not "
-             "captured can never be recovered"),
-        Step("snapshot", ("--backfill-only",),
-             "actuals feed the projection's per-90 rates, so they have to land before "
-             "it runs"),
-        Step("project", ("--horizon", str(settings.horizon), "--chips"),
-             "a capture with no projection is an inconsistency `status` exits 7 for, "
-             "and projecting is cheap; the chip window rides along so every week a "
-             "chip could be played has a value"),
-    ]
-    standings, not_standings = _standings_or_skip(warehouse)
-    steps += standings
-    skipped = list(not_standings)
-    # A finished gameweek makes the previous picks stale, and stale ownership is withheld
-    # from the brief, so left alone it would read "not shown" until the next run.
-    picks, not_picks = _picks_or_skip(warehouse)
-    steps += picks
-    skipped += not_picks
-    return steps, skipped
+CAPTURE = (
+    Step("snapshot", ("--force",), "refresh market, fixtures, lineups and your squad"),
+    Step("snapshot", ("--backfill-only",), "refresh player results before grading"),
+)
 
 
-def _picks_or_skip(warehouse: Reading) -> tuple[list[Step], list[Skipped]]:
-    """The rival picks for the last finished gameweek, if they are behind it."""
-    what = "the rival picks"
+def _refresh_rivals(warehouse: Reading) -> tuple[list[Step], list[Skipped]]:
     if not warehouse.readable:
-        return [], [Skipped(what, warehouse.problem)]
-    if not warehouse.league_known:
-        return [], [Skipped(what, "no league is known yet; a first `make rivals` "
-                                  "records them")]
-    picks = warehouse.rivals
-    if not warehouse.picks_behind:
-        return [], [Skipped(what, f"rivals hold gameweek {picks.gameweek}, "
-                                  f"the last finished one; ownership is fresh")]
-    if picks.last_finished is None:
-        return [], [Skipped(what, "no gameweek has finished, so there are no picks to "
-                                  "capture yet")]
-    return [Step("rivals", (),
-                 f"rival picks are from gameweek {picks.gameweek} and "
-                 f"gameweek {picks.last_finished} has finished; ownership would be "
-                 f"withheld as stale until they are refreshed"
-                 if picks.gameweek and picks.managers else
-                 f"no rival picks captured yet and gameweek {picks.last_finished} "
-                 f"has finished")], []
-
-
-def _standings_or_skip(warehouse: Reading) -> tuple[list[Step], list[Skipped]]:
-    """The league table refresh if there is a league to refresh, else why not."""
-    what = "the standings refresh"
-    if not warehouse.readable:
-        return [], [Skipped(what, warehouse.problem)]
-    if not warehouse.league_known:
-        return [], [Skipped(what, "no league is known yet; a first `make rivals` "
-                                  "records them")]
-    return [Step("rivals", ("--standings-only",),
-                 "the league table is public and one request; a stale one is not stale "
-                 "for want of a snapshot, it is stale because nothing asked")], []
+        return [], [Skipped("standings and picks", warehouse.problem)]
+    if warehouse.gameweek or warehouse.rivals.last_finished or warehouse.deadline:
+        return [Step("rivals", (), "refresh standings and the latest public squads")], []
+    if warehouse.league_known:
+        return [Step("rivals", ("--standings-only",), "refresh the league table")], [
+            Skipped("rival picks", "no gameweek has finished yet")]
+    return [], [Skipped("standings and picks", "no target gameweek or league yet")]
 
 
 def _grading(warehouse: Reading) -> tuple[list[Step], list[Skipped]]:
@@ -319,7 +262,7 @@ def _grading(warehouse: Reading) -> tuple[list[Step], list[Skipped]]:
     pending = warehouse.settleable
     if not pending:
         return [], [Skipped("grading", "no finished gameweek is waiting to be graded")]
-    return [Step("settle", ("--gameweek", str(gameweek), "--learn"),
+    return [Step("settle", ("--gameweek", str(gameweek), "--learn", "--no-backfill"),
                  f"gameweek {gameweek} has finished and has never been graded",
                  gameweek=gameweek)
             for gameweek in pending], []
@@ -334,9 +277,6 @@ def _ranking() -> list[Step]:
     so its 7 is what the run reports, deliberately.
     """
     return [
-        Step("rivals", (), "effective ownership has to exist before it can be judged; a "
-                           "player in no rival squad is owned by 0%, not unknown"),
-        Step("recommend", (), "the ranking is what the run exists to produce"),
         Step("status", (), "the run ends by checking the state it claims to have left "
                            "behind, rather than that each command exited zero"),
     ]
@@ -382,22 +322,24 @@ def due(*, now: datetime, warehouse: Reading, settings: Settings = Settings()) -
     write, query or run a subprocess, and a Plan is safe to produce anywhere.
     """
     hours = storage.hours_until(warehouse.deadline, now)
+    locked = warehouse.deadline is not None and warehouse.deadline <= now
 
     # The capture is due whatever the warehouse says - on a host that has none, it is
     # what creates one, and refusing to bootstrap is how a new server stays empty.
-    steps, skipped = _capture(settings, warehouse)
+    rivals, skipped = _refresh_rivals(warehouse)
     graded, not_graded = _grading(warehouse)
     ranking, not_ranking = _ranking_or_skip(warehouse, hours)
-    if any(s.command == "rivals" and s.args == () for s in steps):
-        # The capture above already refreshed the picks for the same gameweek.
-        ranking = [s for s in ranking if not (s.command == "rivals" and s.args == ())]
-    steps += graded + ranking
+    if locked and hours == 0:
+        ranking, not_ranking = [], [Skipped("the ranking half", "the deadline has arrived")]
+    project = Step("project", ("--horizon", str(settings.horizon), "--chips"),
+                   "use settled results to forecast transfers and the remaining chip weeks")
+    steps = [*CAPTURE, *graded, project, *rivals, *ranking]
     skipped += not_graded + not_ranking
 
     steps += _tail()
 
     notes = []
-    if hours is not None and hours < 0 and warehouse.gameweek is not None:
+    if locked and warehouse.gameweek is not None:
         notes.append(locked_note(warehouse.gameweek, warehouse.deadline, now,
                                  warehouse.last_kickoff))
     elif caveat := firm_caveat(hours):
@@ -489,6 +431,23 @@ def run(plan: Plan, executor: Executor) -> Outcome:
     for step in plan.steps:
         results.append(Result(step=step, code=executor(step)))
     return Outcome(plan=plan, results=tuple(results))
+
+
+def run_live(path: Path | str, executor: Executor) -> Outcome:
+    """Decide what to grade and recommend from the capture just made."""
+    results = []
+    for step in CAPTURE:
+        result = Result(step=step, code=executor(step))
+        results.append(result)
+        if result.failed:
+            # Never grade an incomplete backfill or advise from an earlier capture.
+            plan = Plan(job=JOB, at=datetime.now(timezone.utc),
+                        steps=tuple(r.step for r in results))
+            return Outcome(plan, tuple(results))
+    plan = due(now=datetime.now(timezone.utc), warehouse=read_warehouse(path))
+    print(render(plan), flush=True)
+    remaining = run(replace(plan, steps=plan.steps[len(CAPTURE):]), executor)
+    return Outcome(plan, (*results, *remaining.results))
 
 
 @dataclass(frozen=True)
@@ -602,7 +561,7 @@ def summarise(plan: Plan) -> str:
         gameweeks = [str(step.gameweek) for step in grading]
         which = "gameweek" if len(gameweeks) == 1 else "gameweeks"
         return f"{which} {', '.join(gameweeks)} ready to grade - run `make now`"
-    if any(step.command == "recommend" for step in plan.steps):
+    if any(step.command == "status" for step in plan.steps):
         # The hours cannot be absent while a ranking is due - the window is what put the
         # ranking in the plan - but saying "deadline in Noneh" if that ever stops being
         # true is worse than saying less.
@@ -682,13 +641,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     config.load()
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
 
-    # Read and closed before anything runs: the steps open the warehouse themselves, and
-    # each of them writes to it.
-    plan = due(now=datetime.now(timezone.utc), warehouse=read_warehouse(args.db),
-               settings=Settings())
-
-    print(render(plan))
     if args.dry_run:
+        print(render(due(now=datetime.now(timezone.utc), warehouse=read_warehouse(args.db))))
         print("\nnothing above was run.")
         return EXIT_OK
 
@@ -699,7 +653,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                   f"dead token.", file=sys.stderr)
             return EXIT_LOCKED
         print()
-        outcome = run(plan, SubprocessExecutor(agent=agent_binary(), db=args.db))
+        outcome = run_live(args.db, SubprocessExecutor(agent=agent_binary(), db=args.db))
     print(render_outcome(outcome))
     return outcome.exit_code
 

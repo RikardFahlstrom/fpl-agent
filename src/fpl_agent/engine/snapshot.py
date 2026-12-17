@@ -143,7 +143,14 @@ async def capture(conn, client: FPLClient, *, kind: str = "manual") -> CaptureRe
     if entry_id:
         try:
             my_team = await client.get_my_team(entry_id)
-            picks = storage.record_my_team(conn, snapshot_id, entry_id, my_team)
+            week = storage.target_gameweek(bootstrap)
+            previous = None
+            if week and week > 1:
+                try:
+                    previous = await client.get_manager_gameweek_picks(entry_id, week - 1)
+                except Exception:
+                    logger.warning("Previous picks unavailable. Free Hit reversion may be unknown.")
+            picks = storage.record_my_team(conn, snapshot_id, entry_id, my_team, previous)
             logger.info("captured own squad: %s picks", picks)
         except Exception as e:
             # Kept a warning on purpose: the market half is the irrecoverable one and

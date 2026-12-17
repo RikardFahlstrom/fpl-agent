@@ -48,7 +48,7 @@ of them holds a rule of its own.
 
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from . import storage
@@ -118,6 +118,13 @@ def _stored_deadline(conn: sqlite3.Connection, gameweek: int) -> Optional[str]:
     `status`, `brief` and the scheduler open read-only and never migrate, and a
     missing column there means "none stored", not a broken warehouse.
     """
+    # Join to snapshot so a historical replay cannot see later published schedules.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='event_deadline'").fetchone():
+        published = conn.execute(
+            """SELECT d.deadline_time FROM event_deadline d JOIN snapshot s ON d.snapshot_id=s.id
+               WHERE d.gameweek=? ORDER BY s.id DESC LIMIT 1""", (gameweek,)).fetchone()
+        if published:
+            return published[0]
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(snapshot)")}
     if "deadline_time" not in columns:
         return None
@@ -156,8 +163,7 @@ def target(conn: sqlite3.Connection) -> Optional[Target]:
 def last_kickoff(conn: sqlite3.Connection, gameweek: int) -> Optional[datetime]:
     """When the gameweek's last fixture kicks off, or None with no kickoff recorded.
 
-    FPL rolls its `is_next` over to the following gameweek only after every fixture of the
-    round has been played, so this is the earliest the target can move on.
+    Only FPL's event flags establish the new target. This time is for display.
     """
     row = conn.execute("SELECT MAX(kickoff_time) AS last FROM fixture WHERE event = ?",
                        (gameweek,)).fetchone()
@@ -173,11 +179,20 @@ def locked_note(gameweek: int, deadline: datetime, now: datetime,
                 last_kickoff: Optional[datetime]) -> str:
     """Why a gameweek whose deadline has passed is not advised for, and when that ends."""
     gone = storage.hours_until(now, deadline)
-    ends = ("after its last fixture finishes" if last_kickoff is None else
-            f"after its last fixture (kick-off {last_kickoff:%a %d %b %H:%M} UTC) finishes")
+    fixture = (f" Its last fixture (kick-off {last_kickoff:%a %d %b %H:%M} UTC) "
+               "does not set the deadline." if last_kickoff else "")
     return (f"gameweek {gameweek} is locked: its deadline passed {gone}h ago, so nothing "
-            f"is advised for it. FPL rolls over to gameweek {gameweek + 1} {ends} and its "
-            f"points are confirmed; capture again then and the run advises for that one.")
+            f"is advised for it. Capture again when FPL rolls over to gameweek {gameweek + 1}.{fixture}")
+
+
+def require_open_deadline(conn):
+    """Standalone advice commands also lock at the published instant."""
+    target = require_target(conn)
+    if target.deadline is None:
+        raise LookupError("deadline unknown, refresh the snapshot")
+    if target.deadline <= datetime.now(timezone.utc):
+        raise LookupError(f"gameweek {target.gameweek} is locked")
+    return target
 
 
 def firm_caveat(hours: Optional[int]) -> Optional[str]:

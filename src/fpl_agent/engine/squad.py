@@ -66,16 +66,20 @@ def best_xi(players: Iterable[Candidate]) -> tuple[Candidate, ...]:
     by_type: dict[int, list[Candidate]] = {t: [] for t in SQUAD_SHAPE}
     for p in players:
         by_type.setdefault(p.element_type, []).append(p)
+
+    def starting_gain(player: Candidate) -> float:
+        return (1 - BENCH_VALUE) * player.xp - player.bench_xp
+
     for group in by_type.values():
-        group.sort(key=lambda p: -p.xp)
+        group.sort(key=starting_gain, reverse=True)
     best: tuple[Candidate, ...] = ()
-    best_xp = -1.0
+    best_xp = float("-inf")
     for d, m, f in FORMATIONS:
         if len(by_type[1]) < 1 or len(by_type[2]) < d or len(by_type[3]) < m \
                 or len(by_type[4]) < f:
             continue
         xi = tuple(by_type[1][:1] + by_type[2][:d] + by_type[3][:m] + by_type[4][:f])
-        xp = sum(p.xp for p in xi)
+        xp = sum(starting_gain(p) for p in xi)
         if xp > best_xp:
             best, best_xp = xi, xp
     return best
@@ -183,7 +187,7 @@ def greedy_squad(candidates: Iterable[Candidate], budget: int,
 def best_squad(candidates: Iterable[Candidate], budget: int,
                team_limit: int = DEFAULT_TEAM_LIMIT, *,
                base: Iterable[int] = (), max_changes: Optional[int] = None,
-               required: Iterable[int] = ()) -> Optional[Squad]:
+               required: Iterable[int] = (), exact_changes: bool = False) -> Optional[Squad]:
     """The optimal legal squad for the existing XI + discounted-bench objective.
 
     Each player has two binary variables: owned and starting (starting <= owned).
@@ -192,8 +196,9 @@ def best_squad(candidates: Iterable[Candidate], budget: int,
 
     `max_changes` with `base` (the element ids already held) limits the answer to at
     most that many players not in `base`: what a few transfers can reach, as opposed to
-    a rebuild. A base player missing from the pool counts as already sold. `required`
-    element ids must be in the squad; one the pool does not hold means no answer.
+    a rebuild. A base player missing from the pool counts as already sold.
+    With `exact_changes`, require that count so tied squads cannot hide a cheaper plan.
+    Required element ids must be in the squad; one the pool does not hold means no answer.
     """
     import numpy as np
     from scipy.optimize import Bounds, LinearConstraint, milp
@@ -233,7 +238,7 @@ def best_squad(candidates: Iterable[Candidate], budget: int,
         constraint({i: -1, n + i: 1}, -np.inf, 0)
     if max_changes is not None:
         constraint({i: 1 for i, c in enumerate(pool) if c.element_id in base},
-                   len(base) - max_changes, np.inf)
+                   len(base) - max_changes, len(base) - max_changes if exact_changes else np.inf)
     for i, c in enumerate(pool):
         if c.element_id in required:
             constraint({i: 1}, 1, 1)

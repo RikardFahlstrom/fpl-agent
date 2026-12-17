@@ -211,6 +211,24 @@ BB = held.ChipState("bboost", "available", 1, 19, None)
 TC = held.ChipState("3xc", "available", 1, 19, None)
 
 
+class CalendarTests(unittest.TestCase):
+    def test_save_the_last_week_for_the_chip_that_benefits_more(self):
+        bench = chips.decide(BB, [value(18, 8), value(19, 9)], 18)
+        captain = chips.decide(TC, [value(18, 7), value(19, 12)], 18)
+        self.assertEqual(chips.plan_chip_weeks([captain, bench], {"bboost": 8, "3xc": 7}, 18),
+                         {"bboost": 18, "3xc": 19})
+
+    def test_expiry_uses_a_positive_chip_below_the_bar_but_never_a_loss(self):
+        captain = chips.decide(TC, [value(19, 4), value(20, 20)], 19)
+        self.assertTrue(captain.play_now)
+        self.assertEqual(chips.plan_chip_weeks([captain], {"3xc": 4}, 19), {"3xc": 19})
+        self.assertEqual(chips.plan_chip_weeks([captain], {"3xc": -1}, 19), {})
+
+    def test_incomplete_projections_do_not_imply_expiry(self):
+        captain = chips.decide(TC, [value(5, 6)], 5)
+        self.assertEqual(chips.plan_chip_weeks([captain], {"3xc": 6}, 5), {})
+
+
 class DecideTests(unittest.TestCase):
     """Play now needs both gates: the bar, and best-of-window within the band."""
 
@@ -420,7 +438,7 @@ class ChipVerdictTests(unittest.TestCase):
                                                 "note": "P12, P13, P14, P15"})
 
 
-class RebuildTests(unittest.TestCase):
+class BaselineRebuildTests(unittest.TestCase):
     """Free hit and wildcard: the best legal fifteen against the held one."""
 
     #: An FPL-shaped squad from the test market (types cycle 1-4 by id).
@@ -431,6 +449,11 @@ class RebuildTests(unittest.TestCase):
         self.addCleanup(self.conn.close)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        from unittest.mock import patch
+        from fpl_agent.engine import instructions
+        baseline = patch.object(instructions, "build", instructions.build_baseline)
+        baseline.start()
+        self.addCleanup(baseline.stop)
         self.warehouse = Warehouse(self.conn).healthy()
         self.conn.execute("DELETE FROM my_squad")
         self.warehouse.squad(self.SHAPED)
@@ -469,10 +492,10 @@ class RebuildTests(unittest.TestCase):
             self.project(GAMEWEEK + 1, e, 8.0)
         fh = self.verdict("freehit")
         self.assertFalse(fh.play_now)
-        self.assertIn("GW4 clears it", fh.reason)
+        self.assertIn("hold for GW4", fh.reason)
         week = next(v for v in fh.values if v.gameweek == GAMEWEEK + 1)
         self.assertGreater(week.value, 8.0)
-        self.assertIn("P27", week.note)
+        self.assertTrue(any(player.startswith("P27 ") for player in week.squad))
         self.assertEqual(len(week.squad), 15)
 
     def test_values_are_summed_over_the_post_move_squad(self):
@@ -491,6 +514,7 @@ class RebuildTests(unittest.TestCase):
     def test_a_free_hit_that_clears_the_bar_this_week_fires_and_shows_the_squad(self):
         for e in (23, 27, 31):
             self.project(GAMEWEEK, e, 8.0)
+        self.warehouse.state(chips=json.dumps(FIRST_SET))
         evaluation = self.evaluate()
         fh = next(v for v in evaluation.chips if v.state.name == "freehit")
         self.assertTrue(fh.play_now)
@@ -506,7 +530,7 @@ class RebuildTests(unittest.TestCase):
                 self.project(gw, e, 8.0)
         wc = self.verdict("wildcard")
         self.assertTrue(wc.play_now)
-        self.assertIn("clears the 15 bar", wc.reason)
+        self.assertIn("over normal moves", wc.reason)
         by_week = {v.gameweek: v.value for v in wc.values}
         self.assertGreater(by_week[3], by_week[5])       # three weeks of gain vs one
         text = brief.render_brief(brief.evaluate(

@@ -7,12 +7,9 @@ or to hold, the captain and vice-captain, the starting eleven and the order of t
 chosen for where you stand in your own league. After the gameweek it grades its projections
 and its Instructions against what happened.
 
-**No AI subscription is required to run it.** The engine is plain Python and calls no
-language model: `make now`, `make settle` and `make record` need no Claude subscription, no
-API key and no AI tool of any kind. The `.claude/skills/` directory adds judgement on top
-for anyone who runs it from Claude Code, and is the only part that needs one.
-
-Nothing here ever executes a transfer. The agent tells you what to do; you do it.
+Run **`make now`** after setup. Read the terminal summary or open `logs/gwNN.md`
+for the supporting numbers. Transfers and chip activation stay manual. The engine
+runs locally without an AI service.
 
 ## Install
 
@@ -26,8 +23,9 @@ curl -LsSf https://astral.sh/uv/install.sh | sh    # installs uv to ~/.local/bin
 ```bash
 git clone git@github.com:RikardFahlstrom/fpl-agent.git
 cd fpl-agent
-uv sync                                    # creates .venv, which the Makefile expects
-uv run playwright install chromium         # only for the first credential login
+uv sync --locked
+uv run --locked prek install               # contributors, once per clone
+uv run --locked playwright install chromium         # only for the first credential login
 ```
 
 ## Configure
@@ -53,15 +51,8 @@ Every setting is also an environment variable (`FPL_AUTO_LOGIN`, `FPL_EMAIL`, �
 **the environment wins**. `*.ini` is gitignored. After the first login a token is cached in
 `~/.config/fpl-agent/session.json`, and credentials are no longer needed.
 
-**Log in once.** This is the only step that needs a browser:
-
-```bash
-.venv/bin/fpl-agent snapshot --force        # look for "Captured API token"
-```
-
-After this the cached refresh token renews the session and Chromium is only a fallback. **Do
-not copy the token cache from another machine**: the account service rotates the refresh
-token on every exchange, so two hosts sharing one would fight and both lose.
+The first `make now` handles browser login. Later runs use the cached session.
+Keep the token cache on one machine because the account service rotates refresh tokens.
 
 ## Run
 
@@ -75,15 +66,23 @@ make brief           # rewrite logs/gwNN.md without capturing again
 make test
 ```
 
-**`make now` is the only entry point, and it runs one job.** Every run captures the market
-and your squad first (the snapshot is the one thing that can never be recovered), backfills
-actuals, projects, refreshes the rivals and the league table, settles any gameweek that has
-finished and never been graded, then works out the Instructions and writes the brief. It
-never waits for a deadline to be near: the hours to the deadline are a caveat — far out, it
-says the predicted lineups are not yet firm — not a condition. Once the deadline has passed
-it says the gameweek is **locked**, when FPL rolls over, and advises for nothing until a
-capture targets the next one. It holds a lock for its whole length, so two runs cannot both
-refresh the login. It is safe to run any number of times.
+Each run refreshes your squad, the market, fixtures, lineups and player results.
+It reads the updated database, grades newly finished rounds, updates forecasts,
+fetches standings and the latest public rival squads, and writes the brief.
+If the deadline has passed, the engine waits for FPL to publish a new target before advising.
+The run lock protects the rotating login token.
+
+**Automatic learning** compares actual points with unadjusted forecasts by position.
+Starting with model 0.6.0 history, the engine tests each correction on later rounds.
+It requires three prior rounds and 100 player observations, shrinks the correction
+toward zero with 1,000 prior points and caps it at ±5%. A position only qualifies
+when the correction has reduced cumulative squared error on subsequent rounds.
+The brief reports qualifying positions and reviews the latest graded advice.
+Larger model changes remain proposals in `learnings/`.
+
+**Development** uses the locked uv environment. The prek hook runs Ruff on staged
+Python files and the full test suite. Run `uv run --locked prek run --all-files`
+to check the whole repository.
 
 **The Instructions** open the terminal output and the brief, in a fixed order every run:
 
@@ -91,19 +90,19 @@ refresh the login. It is safe to run any number of times.
   holds), otherwise Chase (prefer players few rivals hold, pulling harder the further
   behind). One small weight, `stance.RANK_WEIGHT`, adjusts the moves, the captain and the
   chip; it is uncalibrated, and at zero the advice is plain expected points. The line says
-  the mode, the gap, and what it changed. Stale or missing ownership is never used — the line
+  the mode, the gap and the score adjustment. Stale or missing ownership is never used — the line
   says so instead.
-- **Chip** — no chip, bench boost, triple captain, free hit and wildcard are compared as
-  whole alternatives, each with its own best moves, each scored as net expected points
-  against doing nothing. Each chip still has to clear its own bar and be the best remaining
-  week within a noise band; otherwise the answer is hold, with the margin to the best
-  alternative. A chip that is played, expired or not yet open is reported as it is and never
-  valued.
-- **Moves** — how many transfers to make over the 3-gameweek horizon, netting out 4-point
-  hits beyond your free transfers, with a default hit cap of 2 (a chip lifts it) and the club
-  limit. Beside it: doing nothing, and the best single swap, so the value of extra moves is
-  visible. With nothing worth doing it says *no move* and gives the margin. The solver
-  proves its answer optimal or says it did not; a partial answer is never presented as advice.
+- **Chip** — compare opening choices on the same four-gameweek horizon, or through
+  the final fixture when closer. Each choice gets its own continuation. One chip may
+  be used per week. There is no minimum gain required to play an expiring chip.
+  For chips available beyond the horizon, the best projected later gain on today's
+  squad estimates the value of saving each chip. This approximation ignores conflicts
+  between later chip dates.
+- **Moves** — the optimizer considers every legal transfer count each week, including
+  rolling. Each paid move costs the full hit. Free Hit restores the permanent squad
+  and bank after one week. Wildcard changes persist. Both preserve free transfers.
+  The plan uses today's prices and availability, the captured selling prices, squad
+  quotas, club limit and transfer cap. It recalculates on each run.
 - **Starting XI, Captain, Vice-captain, Bench** — the best legal eleven on the squad after
   the moves, the captain with the why, a vice-captain, and the bench in the order the
   automatic substitutions will use it, each with a short reason.
@@ -121,18 +120,21 @@ deviations can be graded. A bare `make record` records nothing.
 **Reading the brief.** `logs/gwNN.md` opens with the Instructions block and then the same
 lines every run — Ownership, Chips, Availability, Deadline, Learnings, Data — each saying
 "none" or "not evaluated" when there is nothing, so you look at the same line every time.
-The sections beneath show the working. Chips are valued week by week to the set's expiry
-(`project --chips` projects that far); `## Chips` shows it. Ownership is how many of the
-rivals in your leagues hold each player, and is withheld (with the reason) when the rival
-picks are older than the last finished gameweek. Gameweek references include deadline dates
-in Stockholm time. The previous-round line says whether it is settled and, once settled,
-summarises your rank movement and gap to the leader from final saved standings.
+The Chips table shows projected points after hits and the score used for ranking.
+The score also includes the league adjustment and any estimated future chip value
+forgone. An opening choice's margin compares the entire plan, including later moves.
+Only the next week has published lineup predictions.
 
-Free Hit, Wildcard and the transfer plan use a MILP solver over the stored projections,
-maximising the XI plus the existing discounted bench value under the budget, squad shape and
-club limit. A solve that cannot establish optimality within 30 seconds fails explicitly. To
-compare it with the previous greedy search, without writing to the warehouse, run
-`.venv/bin/python tools/benchmark-squad.py` (or pass `--db PATH`).
+The mixed-integer solver chooses each week's squad, formation and captain together.
+The objective counts the starters, captain bonuses and any boosted bench, less hits.
+Bench order and vice-captain use projected scores. Substitutions are scored in
+historical replays, with no speculative autosub points added to the objective.
+An unproven solve yields no transfer or chip recommendation.
+
+Run **`make backtest`** to replay the latest usable snapshot before each finished
+deadline in memory. See [the replay report](docs/BACKTEST.md) for results, sample
+limitations and the distinction between individual decisions and a season simulation.
+`make recommend` also prints a diagnostic ranking of individual swaps.
 
 The individual steps are `fpl-agent snapshot`, `project`, `rivals`, `recommend`, `settle`,
 `record`, `status` and `brief` — run `fpl-agent` for the list. The order matters: actuals
@@ -162,8 +164,9 @@ commands write, so what Claude sees is what `make status` sees, not a second opi
 | Stage | What it does |
 | --- | --- |
 | `snapshot` | Market, fixtures, scoring rules, your squad and predicted lineups into SQLite |
-| `projection` | Expected points per player over a 3-gameweek horizon, weights read from FPL's own `game_config` |
+| `projection` | Expected points per player over a four-gameweek horizon, weights read from FPL's own `game_config` |
 | `rivals` | Rival squads and the league table from your leagues, for ownership and for your stance |
+| `strategy` | Weekly squads, chip choices, captains, hits and transfer rollover |
 | `instructions` | The XI, captain, vice-captain, bench, the transfer plan and the chip, as one value, stored per run |
 | `settle` | Grades projections against actuals, slices the error, drafts a learning, grades the Instructions |
 | `record` | Logs the moves, captain and chip you actually played |
@@ -177,7 +180,7 @@ version on the same gameweeks rather than silently replacing it.
 src/fpl_agent/
   api/               the FPL side of the wire: client, auth, headless_auth,
                      account; and rotowire_scraper, the one other source
-  engine/            snapshot, actuals, lineups, projection, scoring, pricing,
+  engine/            snapshot, actuals, lineups, calibration, projection, scoring, pricing,
                      rivals, recommend, moves, stance, instructions, grading,
                      recording, settle, status, brief, schedule, storage
   config, cli        settings from fpl-agent.ini; the `fpl-agent` command

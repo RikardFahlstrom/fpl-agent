@@ -175,6 +175,7 @@ class StoreTests(InstructionsTestCase):
         # The deadline is 07:30 UTC on 5 September.
         self.store(now=datetime(2026, 9, 4, 12, 0, tzinfo=timezone.utc))
         before, _ = self.store(now=datetime(2026, 9, 5, 7, 0, tzinfo=timezone.utc))
+        self.store(now=datetime(2026, 9, 5, 7, 30, tzinfo=timezone.utc))  # exactly at lock
         self.store(now=datetime(2026, 9, 5, 9, 0, tzinfo=timezone.utc))   # after the lock
         found = instructions.last_before_deadline(self.conn, GAMEWEEK, MODEL_VERSION)
         self.assertEqual(found.id, before)
@@ -240,7 +241,7 @@ class StoreTests(InstructionsTestCase):
         self.assertEqual(count(), 2)
 
 
-class ChipChoiceTests(InstructionsTestCase):
+class BaselineChipChoiceTests(InstructionsTestCase):
     """Chips as whole alternatives: no chip, each chip with its own best moves."""
 
     def setUp(self):
@@ -267,8 +268,8 @@ class ChipChoiceTests(InstructionsTestCase):
 
     def build(self):
         capture = warehouse.latest(self.conn)
-        return instructions.build(self.conn, GAMEWEEK, MODEL_VERSION, self.holding(),
-                                  capture=capture)
+        return instructions.build_baseline(self.conn, GAMEWEEK, MODEL_VERSION, self.holding(),
+                                           capture=capture)
 
     def test_a_flat_week_holds_and_names_the_best_alternative_with_its_margin(self):
         built = self.build()
@@ -293,7 +294,7 @@ class ChipChoiceTests(InstructionsTestCase):
         built = self.build()
         self.assertEqual(built.chip, "bboost")
         self.assertTrue(built.chip_note.startswith("play bench boost"))
-        self.assertIn("ahead of the best alternative", built.chip_note)
+        self.assertIn("ahead of normal moves", built.chip_note)
 
     def test_a_big_enough_gap_in_the_market_plays_the_wildcard_with_its_rebuild_moves(self):
         unowned = [23, 27, 31, 22, 26, 30, 20, 24]
@@ -302,7 +303,7 @@ class ChipChoiceTests(InstructionsTestCase):
         self.assertEqual(built.chip, "wildcard")
         self.assertEqual(built.plan.chip, "wildcard")
         self.assertGreater(len(built.moves), 4)         # past what a capped plan would make
-        self.assertEqual(built.alternatives[0].plan.hit_cap, 2)
+        self.assertIsNone(built.alternatives[0].plan.hit_cap)
 
     def test_the_moves_shown_are_the_chosen_alternatives_moves(self):
         self.flat_but([23, 27, 31, 22, 26, 30, 20, 24], 6.0)
@@ -337,7 +338,7 @@ class ChipChoiceTests(InstructionsTestCase):
 
         with mock.patch.object(movesmod, "plan", failing):
             built = self.build()
-        self.assertIsNone(built.chip)
+        self.assertEqual(built.chip, "3xc")  # the independently feasible alternative
         bench = next(a for a in built.alternatives if a.chip == "bboost")
         self.assertFalse(bench.playable)
         self.assertIn("could not be planned", bench.reason)

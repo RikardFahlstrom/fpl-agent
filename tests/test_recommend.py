@@ -52,9 +52,6 @@ class SeedMixin:
         `recommend` reads projections rather than running them, so the fixture has to
         do what `make now` does: project, then recommend. Pass project=False to
         exercise the horizon that was never run.
-
-        `db` takes a path for callers that need a warehouse on disk - the MCP tool
-        opens one by path, read-only, rather than being handed a connection.
         """
         conn = storage.connect(db)
         self.addCleanup(conn.close)

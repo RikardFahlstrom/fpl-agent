@@ -106,7 +106,7 @@ class Warehouse:
 
     def state(self, bank=10, free_transfers=1, transfer_cost=4, chips="[]"):
         self.conn.execute(
-            "INSERT OR REPLACE INTO my_state VALUES (?,1,?,1000,?,?,?)",
+            "INSERT OR REPLACE INTO my_state VALUES (?,1,?,1000,?,?,?,0)",
             (self.snapshot_id, bank, free_transfers, transfer_cost, chips))
 
     def wildcard(self):
@@ -221,13 +221,24 @@ class DecisionContextTests(BriefTestCase):
             "INSERT INTO league_standing VALUES (100,2,?,?,?,?,?,1,'t')",
             [(99, 1, 1, 50, 210), (888, 2, 4, 62, 194)])
         self.conn.execute("UPDATE my_state SET entry_id=888")
-        evaluation = self.evaluate()
+        with mock.patch.dict(os.environ, {"FPL_RIVAL_LEAGUES": "100"}):
+            evaluation = self.evaluate()
         for text in (brief.render_brief(evaluation),
                      "\n".join(brief.render_block(evaluation, markdown=False))):
             self.assertIn("settled", text)
             self.assertIn("The inner: 4 → 2 (up 2)", text)
             self.assertIn("62 points", text)
             self.assertIn("16 points behind the leader", text)
+
+    def test_final_standings_are_available_without_a_forecast_to_grade(self):
+        self.warehouse.healthy()
+        self.warehouse.fixtures(gameweek=2, finished=True)
+        self.conn.execute("INSERT INTO league VALUES (42,'My league','x',6,'t')")
+        self.conn.execute("INSERT INTO league_standing VALUES (42,2,1,1,2,62,194,1,'t')")
+        with mock.patch.dict(os.environ, {"FPL_RIVAL_LEAGUES": "42"}):
+            text = brief.previous_line(self.evaluate())
+        self.assertIn("no target forecast to grade", text)
+        self.assertIn("My league: 2 → 1", text)
 
     def test_provisional_standings_are_not_reported_as_a_final_league_result(self):
         self.warehouse.healthy()
@@ -239,7 +250,8 @@ class DecisionContextTests(BriefTestCase):
         self.conn.execute(
             "INSERT INTO league_standing VALUES (100,2,888,2,4,62,194,0,'t')")
         self.conn.execute("UPDATE my_state SET entry_id=888")
-        text = "\n".join(brief.render_block(self.evaluate()))
+        with mock.patch.dict(os.environ, {"FPL_RIVAL_LEAGUES": "100"}):
+            text = "\n".join(brief.render_block(self.evaluate()))
         self.assertIn("settled", text)
         self.assertIn("final standings unavailable", text)
         self.assertNotIn("up 2", text)
@@ -292,35 +304,26 @@ class MovesRowTests(BriefTestCase):
         return [line for line in brief.render_block(self.evaluate(**kwargs))
                 if line.startswith("- **Moves:**")][0]
 
-    def test_a_move_over_the_bar_is_recommended_with_its_net(self):
+    def test_the_selected_transfer_and_rollover_are_visible(self):
         row = self.moves()
-        self.assertIn("1 transfer - P17 in for", row)
-        self.assertIn("net +3.0 no hit", row)
-        self.assertIn("Beside it: do nothing 0.0; best single swap P17 in for", row)
+        self.assertIn("P16 in for", row)
+        self.assertIn("Hit 0 points. 1 free now, 1 free next week", row)
 
-    def test_under_the_bar_it_says_no_move_and_the_margin(self):
-        row = self.moves(min_net_xp=100)
-        self.assertIn("no move - the best plan, P17 in for", row)
-        self.assertIn("97.0 under the 100.0 bar", row)
-
-    def test_the_threshold_is_overridable_from_the_environment(self):
+    def test_old_thresholds_do_not_override_the_horizon(self):
+        expected = self.moves()
+        self.assertEqual(self.moves(min_net_xp=100), expected)
         with mock.patch.dict(os.environ, {brief.MIN_NET_XP_ENV: "100"}):
-            self.assertIn("under the 100.0 bar", self.moves())
+            self.assertEqual(self.moves(), expected)
 
-    def test_the_free_transfers_and_the_hit_cap_are_shown(self):
-        self.assertIn("(1 free transfer, hit cap 2)", self.moves())
-
-    def test_an_active_wildcard_lifts_the_cap_and_says_so(self):
+    def test_an_active_wildcard_lifts_the_cap(self):
         self.warehouse.wildcard()
         self.conn.commit()
-        row = self.moves()
-        self.assertIn("no hit (wildcard)", row)
-        self.assertIn("no hits while the wildcard is played", row)
+        self.assertEqual(self.evaluate().instructions.chip, "wildcard")
+        self.assertIn("Hit 0 points", self.moves())
 
-    def test_no_horizon_projected_is_a_sentence_not_a_traceback(self):
+    def test_a_single_projected_week_is_priced_over_one_week(self):
         self.conn.execute("DELETE FROM projection WHERE gameweek > ?", (GAMEWEEK,))
-        self.conn.commit()
-        self.assertIn("not evaluated - the horizon is not projected", self.moves())
+        self.assertEqual(len(self.evaluate().instructions.calendar), 1)
 
     def test_a_squad_that_is_not_fpl_shaped_cannot_be_planned_and_says_so(self):
         self.conn.execute("DELETE FROM my_squad")

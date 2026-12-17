@@ -49,7 +49,8 @@ from typing import Optional
 
 from .. import config
 from . import schedule, stance, storage, warehouse
-from .projection import HORIZON_GAMEWEEKS, MODEL_VERSION
+from .projection import MODEL_VERSION
+from .strategy import HORIZON as HORIZON_GAMEWEEKS
 from .snapshot import SQUAD_SIZE
 
 logger = logging.getLogger("fpl_status")

@@ -203,6 +203,25 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM fixture_snapshot").fetchone()[0], 1)
 
+    def test_legacy_actuals_migration_preserves_data_and_allows_another_fixture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.db"
+            old = sqlite3.connect(path)
+            old.executescript(storage.SCHEMA.replace(
+                "PRIMARY KEY (element_id, round, fixture_id)", "PRIMARY KEY (element_id, round)"))
+            storage.upsert_players(old, _bootstrap())
+            storage.record_player_gameweeks(old, [_history(1, 1, 8)])
+            old.commit()
+            old.close()
+            upgraded = storage.connect(path)
+            try:
+                storage.record_player_gameweeks(upgraded, [dict(_history(1, 1, 3), fixture=2)])
+                totals = upgraded.execute("SELECT COUNT(*), SUM(total_points) FROM player_gameweek")
+                self.assertEqual(tuple(totals.fetchone()), (2, 11))
+                self.assertEqual(upgraded.execute("PRAGMA foreign_key_check").fetchall(), [])
+            finally:
+                upgraded.close()
+
     def test_player_gameweeks_are_idempotent(self):
         boot = _bootstrap()
         storage.upsert_players(self.conn, boot)
@@ -232,6 +251,7 @@ class StorageTests(unittest.TestCase):
         state = self.conn.execute("SELECT * FROM my_state").fetchone()
         self.assertEqual(state["free_transfers"], 1)     # limit 2 - made 1
         self.assertEqual(state["bank"], 5)
+        self.assertEqual(state["transfers_made"], 1)
 
     def test_preseason_null_transfer_state_is_preserved(self):
         boot = _bootstrap()

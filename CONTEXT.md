@@ -13,8 +13,8 @@ hand: `make now`.
 ## job
 
 The one thing `make now` runs: `schedule.JOB`, `fpl-agent schedule`. It captures first, then
-backfills, projects, refreshes the rivals and the league table, settles every gameweek that
-can be graded, ranks, checks the state it left behind, works out the *Instructions* and
+backfills, settles every gameweek that can be graded, projects, refreshes the rivals
+and the league table, ranks, checks the state it left behind, works out the *Instructions* and
 writes the brief. It is not a schedule — nothing is scheduled, a person runs it — and it
 does not wait on a deadline: the hours to the deadline are stated as a caveat, never used as
 a condition. It is safe to run on a day when the answer is nothing, and any number of times.
@@ -99,14 +99,9 @@ and the predicted lineups as they stood at that moment. It is the irrecoverable 
 `bootstrap-static` serves current state only, so a day not captured can never be
 recovered, and every projection is tied to the capture it was made from.
 
-Inside the schedule, "the capture" is a step group rather than a single step —
-`snapshot --force`, the backfill, `project`, the league table refresh (`rivals
---standings-only`, planned once a league is known) and the rival picks when they are behind
-the last finished gameweek, because *stale ownership* is withheld rather than shown. A
-capture is not finished until it has been projected: leaving those separately gated is what
-used to leave the warehouse holding a snapshot with no projections between Tuesday and
-Friday, which `status` calls an inconsistency exits 7 for. The table refresh is in the group
-for the mirror reason: gated behind a deadline window, it sat five days stale.
+The live job reads the warehouse after snapshot and backfill so a newly finished
+round contributes to calibration in the same run. It then projects and refreshes
+the standings and latest public picks together.
 
 *Which* capture a later reader means is `engine/warehouse`'s question, and it has four
 answers, each a `Capture` value or None (a fifth question, which rival picks ownership
@@ -240,13 +235,8 @@ Instructions are still produced, with ownership withheld.
 Whether the picks are fresh is one answer, `warehouse.ownership(conn, ledger,
 league_ids) -> OwnershipSource`: the gameweek the picks are for, how many rivals in
 the configured leagues (`config.rival_leagues`) hold them, and the ledger's last
-finished gameweek. `recommend` withholds on it, `status` warns on it, the scheduler's
-*reading* carries it to decide the `rivals` step, and `rivals` captures the ledger's
-last finished gameweek so that the capture is what makes the answer fresh. None of
-the four holds a comparison of its own: three of them did, each docstring promising to
-match the others, and the capture followed a fourth rule (the highest round with
-actuals) that could lag the ledger by a backfill. Rivals captured for a league other
-than the configured ones count as never captured, which for the number shown they are.
+finished gameweek. `recommend` withholds on it, `status` warns on it, the scheduler refreshes all public
+picks on every run. Only configured leagues count.
 
 ## availability
 
@@ -256,6 +246,10 @@ chance) and the predicted lineup, which catches rotation FPL never reports. "15 
 means neither source names anyone; otherwise the names, each with its reason.
 
 ## learning
+
+Each projection automatically uses the positional corrections that pass the
+historical check in `engine/calibration.py`. Each correction is stored with the
+forecast and removed before fitting the next one. Drafts below cover manual changes.
 
 One drafted finding from `settle --learn`: a calibration slice that deviated enough to
 be written down, filed in `learnings/` as `proposed`. It is a claim about the model, not
@@ -299,20 +293,16 @@ GW20, expired) and never valued.
 
 ## chip value
 
-What a chip would add in one gameweek, on the squad after the moves made with no chip: the
-bench's projected points (bench boost), the best XI player's projected points (triple
-captain), the best legal rebuilt squad against the held one for that week (free hit) or
-over the wildcard horizon (wildcard). One value per week from the target to the wall,
-read from stored projections - which is why the capture projects the *chip window*.
+The difference between plans with different opening chip choices. Each continuation
+optimizes the same weeks, with its own transfers and lineups. The brief shows both raw
+net points and the score adjusted for stance and future opportunities.
 
 ## chip window
 
-Every gameweek from the target to the wall of the set in play, projected and stored on
-each capture so a verdict is re-readable later. Only the next gameweek has predicted
-lineups; the rest are rates against fixtures, which is why the current week tends to
-look best and why a verdict needs two gates: the chip's *bar* (a stated number of
-points) and being the best remaining week within a noise band. Under the bar is hold,
-whatever the window says.
+Every gameweek from the target to the expiry of the current set is projected and
+stored. The optimizer plans up to four weeks explicitly. A chip that remains available
+later has an estimated opportunity cost based on its best later projected value.
+Only the next gameweek has predicted lineups.
 
 ## Instructions
 
@@ -323,19 +313,10 @@ choose from; a single recommended course of action, with its alternatives beside
 margin is visible. `instructions.Instructions` is the one value; the terminal and the
 brief's opening block are both rendered from it by `instructions.rows`.
 
-Built, as these parts:
-
-- **Moves** (`engine/moves`): how many transfers, solved exactly over the horizon, netting
-  out 4-point hits beyond the banked free transfers, under a hit cap of 2 that a chip lifts
-  and the club limit; shown beside *do nothing* and the best single swap. Under the bar,
-  "no move" with the margin. A solver that does not prove optimality gives no advice.
-- **Chip**: no chip and each chip compared as *whole alternatives*, each with its own best
-  moves and each scored as net expected points against doing nothing. The chip's own gates
-  (its bar, best remaining week within the noise band) still decide whether it may be
-  played; the highest-scoring playable alternative wins, else hold, with the margin.
-- **Lineup**: the starting eleven that maximises projected points under a legal formation,
-  on the squad after the moves; the captain with the why; a vice-captain; the bench in
-  autosub order, each with a reason.
+The planner in `engine/strategy` chooses legal squads and scoring lineups for each
+week, charging hits after free transfers and enforcing chip windows. Free Hit
+uses a temporary squad. Wildcard purchases carry forward. The brief shows alternatives
+for the opening gameweek and the provisional schedule for the best plan.
 
 It is chosen *for the owner's position in the league*, not for expected points alone: the
 *stance* (below) says which way it leans and why.

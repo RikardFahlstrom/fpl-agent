@@ -51,10 +51,10 @@ def actuals(conn: sqlite3.Connection, gameweek: int,
     if not element_ids:
         return found
     for row in conn.execute(
-            f"SELECT element_id, total_points, minutes FROM player_gameweek "
-            f"WHERE round = ? AND element_id IN ({','.join('?' * len(element_ids))})",
+            f"SELECT element_id, SUM(total_points), SUM(minutes) FROM player_gameweek "
+            f"WHERE round = ? AND element_id IN ({','.join('?' * len(element_ids))}) GROUP BY element_id",
             (gameweek, *element_ids)):
-        found[row["element_id"]] = Actual(row["total_points"] or 0, row["minutes"] or 0)
+        found[row["element_id"]] = Actual(row[1] or 0, row[2] or 0)
     return found
 
 
@@ -90,11 +90,14 @@ def _armband(captain: Slot, vice: Slot, got: dict[int, Actual]) -> Slot:
     return captain
 
 
-def lineup_points(found: Lineup, got: dict[int, Actual]) -> int:
+def lineup_points(found: Lineup, got: dict[int, Actual], chip: Optional[str] = None) -> int:
     """What a lineup scored: the eleven that played, plus the armband's extra."""
     playing, _ = autosubs(found.xi, found.bench, got)
     wearer = _armband(found.captain, found.vice, got)
-    return sum(got[s.element_id].points for s in playing) + got[wearer.element_id].points
+    if chip == "bboost":
+        playing = (*found.xi, *found.bench)
+    extra = 2 if chip == "3xc" else 1
+    return sum(got[s.element_id].points for s in playing) + extra * got[wearer.element_id].points
 
 
 @dataclass(frozen=True)
@@ -173,8 +176,12 @@ def _captain(found: Lineup, got: dict[int, Actual]) -> CaptainGrade:
 
 def _xi(found: Lineup, got: dict[int, Actual]) -> XIGrade:
     everyone = [*found.xi, *found.bench]
+    # Break ties in integer points by keeping the original starters. Otherwise an
+    # equally good formation can look like several unnecessary missed substitutions.
     candidates = [squads.Candidate(s.element_id, s.name, 0, s.element_type, 0,
-                                   float(got[s.element_id].points)) for s in everyone]
+                                   float(got[s.element_id].points),
+                                   bench_xp=0.001 if s in found.bench else 0)
+                  for s in everyone]
     best = squads.best_xi(candidates)
     best_ids = {c.element_id for c in best}
     mine = {s.element_id for s in found.xi}
@@ -219,10 +226,10 @@ def _plan(conn: sqlite3.Connection, record: instructions.Record, model_version: 
         return None, f"doing nothing cannot be graded: {why}"
     needed = [m.in_id for m in taken] + [m.out_id for m in taken]
     got = {**got, **actuals(conn, record.gameweek, [e for e in needed if e not in got])}
-    hit = plan.chosen.hit_cost if plan is not None and taken and not plan.chip else 0
+    hit = plan.chosen.hit_cost if plan is not None and not plan.chip else 0
     swaps = tuple((m.in_name, got[m.in_id].points, m.out_name, got[m.out_id].points)
                   for m in taken)
-    return PlanGrade(swaps, hit, lineup_points(given.lineup, got) - hit,
+    return PlanGrade(swaps, hit, lineup_points(given.lineup, got, given.chip) - hit,
                      lineup_points(unchanged, got)), ""
 
 
@@ -279,11 +286,13 @@ def render(gameweek: int, model_version: str, graded: Optional[Grade]) -> str:
     plan = graded.plan
     if plan is None:
         lines.append(f"  Plan     not graded: {graded.plan_note}.")
-    elif not plan.moves:
+    elif not plan.moves and not record.instructions.chip:
         lines.append(f"  Plan     the advice was no move, so the plan is doing nothing: "
                      f"{plan.plan_points} points.")
     else:
         made = "; ".join(f"{i} ({ip}) in for {o} ({op})" for i, ip, o, op in plan.moves)
+        if record.instructions.chip:
+            made = f"{record.instructions.chip} {made}".strip()
         verdict = (f"beat doing nothing by {pts(plan.gain)}" if plan.gain > 0 else
                    f"lost to doing nothing by {pts(-plan.gain)}" if plan.gain < 0
                    else "matched doing nothing")
